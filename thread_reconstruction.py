@@ -84,13 +84,18 @@ def parse_date(text):
         return None, "invalid"
 
 
+def _ws(v):
+    """Unfold header whitespace without changing the characters (original value kept for evidence)."""
+    return " ".join(str(v or "").split())
+
+
 def _received_dt(chain):
     """(first_hop, last_hop) datetimes from the Received chain (oldest first), None when unparsable."""
     def one(h):
         d, f = parse_date(str(h).rsplit(";", 1)[-1]) if ";" in str(h) else (None, "missing")
         return d if f in ("ok", "no_timezone") else None
     ch = [h for h in (chain or []) if isinstance(h, str)]
-    return (one(ch[0]), one(ch[-1])) if ch else (None, None)
+    return (one(ch[0]), one(ch[-1]), _ws(ch[0])[:300], _ws(ch[-1])[:300]) if ch else (None, None, "", "")
 
 
 def _hdr_all(parsed, key):
@@ -104,13 +109,16 @@ def _node(i, r):
     mids = [x for x in (normalize_id(m) for m in mids_raw) if x]
     irt_raw, ref_raw = str(p.get("in_reply_to") or ""), str(p.get("references") or "")
     dt, dflag = parse_date(p.get("date"))
-    first_rx, last_rx = _received_dt(p.get("received_chain"))
+    first_rx, last_rx, first_rx_raw, last_rx_raw = _received_dt(p.get("received_chain"))
+    reg = [(str(e.get("id")), str(e.get("source_reference") or "").casefold()) for e in (r.get("evidence_register") or [])
+           if isinstance(e, dict) and isinstance(e.get("id"), str)][:300]
     h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
     return {
         "idx": i, "scan_id": str(r.get("scan_id") or ""), "name": str(r.get("name") or "message-%d" % (i + 1)),
-        "msg_id": mids[0] if mids else None, "all_ids": mids, "msg_id_raw": mids_raw[:5],
+        "msg_id": mids[0] if mids else None, "all_ids": mids, "msg_id_raw": [_ws(m) for m in mids_raw[:5]],
         "in_reply_to": extract_ids(irt_raw), "references": extract_ids(ref_raw),
-        "irt_raw": irt_raw[:500], "ref_raw": ref_raw[:1500],
+        "irt_raw": _ws(irt_raw)[:500], "ref_raw": _ws(ref_raw)[:1500], "register": reg,
+        "first_rx_raw": first_rx_raw, "last_rx_raw": last_rx_raw,
         "from_addr": _addr(p.get("from_addr")), "from_display": str(p.get("from_display") or ""),
         "reply_to": _addr(p.get("reply_to")), "sender": _addr(p.get("sender")), "return_path": _addr(p.get("return_path")),
         "to": _addrs(p.get("to")), "cc": _addrs(p.get("cc")),
@@ -164,14 +172,19 @@ def reconstruct(cases, now=None):
         k = (n["key"], header)
         if k not in evmap:
             evmap[k] = "TE%d" % (len(ev) + 1)
+            hl = header.casefold()
             ev.append({"id": evmap[k], "message": n["key"], "scan_id": n["scan_id"], "name": n["name"],
-                       "header": header, "value": str(value)[:300], "provenance": "original_header"})
+                       "header": header, "value": _ws(value)[:300], "provenance": "original_header",
+                       # existing Evidence Register entries of the SAME scan that cite this header (no parallel register is kept)
+                       "register_ids": [i for i, ref in n["register"] if hl in ref][:5]})
         return evmap[k]
 
     findings = []
 
     def F(code, cat, sev, msgs, header, refs, conf, why):
-        if len(findings) < MAX_FINDINGS:
+        if len(findings) >= MAX_FINDINGS:
+            thr["findings_truncated"] = True
+        else:
             findings.append({"id": "TF%d" % (len(findings) + 1), "code": code, "category": cat, "severity": sev,
                              "messages": [m["key"] for m in msgs], "header": header, "evidence": sorted(set(refs)),
                              "confidence": conf, "explanation": why, "basis": "observed"})
@@ -199,15 +212,17 @@ def reconstruct(cases, now=None):
         if len(n["references"]) != len(set(n["references"])):
             F("duplicate_reference_ids", "normal_client_behaviour", "info", [n], "References", [E(n, "References", n["ref_raw"])], 0.6,
               "References repeats an identifier; some clients do this when appending to the chain.")
-        if n["in_reply_to"] and n["references"] and n["in_reply_to"][-1] != n["references"][-1]:
-            F("in_reply_to_not_last_reference", "suspicious", "low", [n], "In-Reply-To",
-              [E(n, "In-Reply-To", n["irt_raw"]), E(n, "References", n["ref_raw"])], 0.45,
-              "The direct parent (In-Reply-To) is not the last entry of References. Some clients and gateways rebuild References, "
-              "so this alone is not evidence of manipulation.")
-        elif n["in_reply_to"] and n["references"] and n["in_reply_to"][-1] not in n["references"]:
-            F("in_reply_to_outside_references", "suspicious", "medium", [n], "In-Reply-To",
-              [E(n, "In-Reply-To", n["irt_raw"]), E(n, "References", n["ref_raw"])], 0.6,
-              "In-Reply-To names a message that does not appear anywhere in the References chain of the same message.")
+        if n["in_reply_to"] and n["references"]:
+            pid_ = n["in_reply_to"][-1]
+            refs_ = [E(n, "In-Reply-To", n["irt_raw"]), E(n, "References", n["ref_raw"])]
+            if pid_ not in n["references"]:
+                F("in_reply_to_outside_references", "suspicious", "medium", [n], "In-Reply-To", refs_, 0.6,
+                  "In-Reply-To names a message that appears nowhere in this message's References chain. Some gateways and clients "
+                  "rebuild References, so this is a structural observation to review, not proof of manipulation.")
+            elif pid_ != n["references"][-1]:
+                F("in_reply_to_not_last_reference", "normal_client_behaviour", "info", [n], "In-Reply-To", refs_, 0.4,
+                  "The direct parent is present in References but is not its last entry (a reply to an earlier message in the chain, "
+                  "or a client that reorders References). Both headers still agree on the ancestry.")
     for mid, group in sorted(by_id.items()):
         if len(group) > 1:
             same = len({(g["from_addr"], norm_subject(g["subject"]), g["date_raw"]) for g in group}) == 1
@@ -221,8 +236,15 @@ def reconstruct(cases, now=None):
                   "this can be a forged reply or a faulty generator, and the headers alone cannot say which.")
 
     # canonical node per id (first by stable order); duplicates collapse into it
-    canon = {mid: g[0] for mid, g in by_id.items()}
-    dup_of = {g_n["key"]: g[0] for g in by_id.values() for g_n in g[1:]}
+    # Identical re-uploads collapse into one node; DIFFERENT messages sharing an id are never merged and the id is ambiguous.
+    canon, dup_of, ambiguous = {}, {}, set()
+    for mid, g in by_id.items():
+        sigs = {(x["from_addr"], norm_subject(x["subject"]), x["date_raw"]) for x in g}
+        if len(sigs) == 1:
+            canon[mid] = g[0]
+            dup_of.update({x["key"]: g[0] for x in g[1:]})
+        else:
+            ambiguous.add(mid)
 
     # ---- B. parent resolution ------------------------------------------------------------------------
     edges, parent, missing = [], {}, {}
@@ -244,6 +266,11 @@ def reconstruct(cases, now=None):
         if not pid:
             continue
         refs = [E(n, hdr, n["irt_raw"] if hdr == "In-Reply-To" else n["ref_raw"])]
+        if pid in ambiguous:                           # several different messages claim this id: no edge is invented
+            if sum(1 for e_ in edges if e_["type"] == "ambiguous_parent") < MAX_MISSING_NODES:
+                edge("ambiguous_parent", n, pid, None, hdr, refs + [E(x, "Message-ID", pid) for x in by_id[pid][:5]], 0.3)
+            parent[n["key"]] = ("ambiguous", pid)
+            continue
         tgt = canon.get(pid)
         if tgt is not None and tgt["key"] == n["key"]:
             continue                                   # self-reference already reported
@@ -281,12 +308,14 @@ def reconstruct(cases, now=None):
     for n in nodes:
         uf.find(dup_of[n["key"]]["key"] if n["key"] in dup_of else n["key"])
     for k, (kind, v) in parent.items():
-        uf.union(k, v if kind == "node" else "missing:" + v)
+        uf.union(k, v if kind == "node" else ("missing:" if kind == "missing" else "ambiguous:") + v)
     for n in nodes:                                   # shared References root also ties orphans together
         if n["key"] in dup_of or n["key"] not in parent and not n["references"]:
             continue
         if n["references"]:
             root_id = n["references"][0]
+            if root_id in ambiguous:
+                continue
             uf.union(n["key"], canon[root_id]["key"] if root_id in canon and canon[root_id]["key"] != n["key"] else "missing:" + root_id)
     for n in nodes:
         if n["key"] in dup_of:
@@ -296,13 +325,17 @@ def reconstruct(cases, now=None):
         groups.setdefault(uf.find(n["key"]), []).append(n)
 
     # ---- D/E/F per conversation ------------------------------------------------------------------------
+    child_count = {}
+    for e in edges:
+        if e["target"]:
+            child_count[e["target"]] = child_count.get(e["target"], 0) + 1
     convs = []
     for gi, (rep, members) in enumerate(sorted(groups.items(), key=lambda kv: kv[0]), 1):
         cid = "CONV-%d" % gi
         keys = {m["key"] for m in members}
         roots = [m for m in members if m["key"] not in parent and m["key"] not in dup_of and not m["references"] and not m["in_reply_to"]]
-        orphans = [m for m in members if parent.get(m["key"], ("",))[0] == "missing"]
-        miss_ids = sorted({parent[m["key"]][1] for m in orphans})
+        orphans = [m for m in members if parent.get(m["key"], ("",))[0] in ("missing", "ambiguous")]
+        miss_ids = sorted({parent[m["key"]][1] for m in orphans if parent[m["key"]][0] == "missing"})
         uniq = [m for m in members if m["key"] not in dup_of]
         # chronology
         def sk(m):
@@ -317,8 +350,9 @@ def reconstruct(cases, now=None):
                   "Date has no time zone; UTC was assumed for ordering only.")
             if m["dt"] and m["first_rx"] and abs((m["first_rx"] - m["dt"]).total_seconds()) > LONG_GAP_S:
                 F("date_received_mismatch", "suspicious", "low", [m], "Date",
-                  [E(m, "Date", m["date_raw"]), E(m, "Received", m["first_rx"].isoformat())], 0.45,
-                  "The Date header and the earliest Received timestamp differ by more than a day (backdating, a queued send or a bad clock).")
+                  [E(m, "Date", m["date_raw"]), E(m, "Received", m["first_rx_raw"])], 0.45,
+                  "Observation: the Date header and the earliest Received timestamp differ by more than a day. Queued sends, "
+                  "delayed delivery and wrong clocks produce this as often as backdating.")
         for m in uniq:
             pk = parent.get(m["key"])
             if pk and pk[0] == "node":
@@ -326,11 +360,11 @@ def reconstruct(cases, now=None):
                 if m["dt"] and p["dt"] and (p["dt"] - m["dt"]).total_seconds() > SKEW_TOLERANCE_S:
                     F("reply_older_than_parent", "suspicious", "medium", [m, p], "Date",
                       [E(m, "Date", m["date_raw"]), E(p, "Date", p["date_raw"])], 0.7,
-                      "The reply is dated earlier than the message it answers (beyond %d s of tolerated clock skew)." % SKEW_TOLERANCE_S)
+                      "Observation: the reply is dated earlier than the message it answers (beyond %d s of tolerated clock skew). Sender clocks are unreliable evidence." % SKEW_TOLERANCE_S)
                 elif m["last_rx"] and p["last_rx"] and (p["last_rx"] - m["last_rx"]).total_seconds() > SKEW_TOLERANCE_S:
                     F("reply_received_before_parent", "suspicious", "low", [m, p], "Received",
-                      [E(m, "Received", m["last_rx"].isoformat()), E(p, "Received", p["last_rx"].isoformat())], 0.5,
-                      "Delivery timestamps place the reply before its parent; receiving servers' clocks may differ.")
+                      [E(m, "Received", m["last_rx_raw"]), E(p, "Received", p["last_rx_raw"])], 0.5,
+                      "Observation: delivery timestamps place the reply before its parent; receiving servers' clocks may differ.")
         # subject manipulation (never a link, only a finding inside an already header-linked conversation)
         base = next(iter(sorted(uniq, key=sk)), None)
         base_subj = norm_subject(base["subject"]) if base else ""
@@ -369,7 +403,7 @@ def reconstruct(cases, now=None):
                       "Earlier messages from %s used Reply-To %s; this one redirects replies to %s%s. %s" % (
                           m["from_addr"], prev or "(none)", m["reply_to"], " (a different domain)" if cross else "", auth_txt))
             if m["from_addr"]:
-                known_from.setdefault(m["from_addr"], m["reply_to"] or "")
+                known_from[m["from_addr"]] = m["reply_to"] or ""
             dn = m["from_display"].strip().casefold()
             if dn and m["from_addr"]:
                 other = {a for a in seen_disp.get(dn, set()) if a != m["from_addr"]}
@@ -399,7 +433,7 @@ def reconstruct(cases, now=None):
             "root": roots[0]["key"] if roots else None, "roots": [r["key"] for r in roots],
             "missing_parents": miss_ids, "orphans": [o["key"] for o in orphans],
             "sequence": [m["key"] for m in ordered],
-            "branches": sum(1 for k in keys if sum(1 for e in edges if e["target"] == k) > 1),
+            "branches": sum(1 for k in keys if child_count.get(k, 0) > 1),
             "participants": [{"address": a, "display": d} for a, d in participants],
             "subject": (base["subject"] if base else ""), "keys": sorted(keys),
             "messages": {m["key"]: {k: (v.isoformat() if isinstance(v, datetime) else (sorted(v) if isinstance(v, set) else v))
@@ -433,17 +467,28 @@ def to_digraph(thr, conversation_id=None):
     convs = [c for c in (thr or {}).get("conversations", []) if conversation_id in (None, c["id"])]
     keys = {k for c in convs for k in c["keys"]}
     bad = {m for f in (thr or {}).get("findings", []) if f["category"] in ("confirmed_structural", "suspicious") for m in f["messages"]}
+    nid = {k: (m.get("scan_id") or k) for c in convs for k, m in c["messages"].items()}
     for c in convs:
         for k, m in c["messages"].items():
-            G.add_node(k, kind="case", label=("%s%s" % ("! " if k in bad else "", (m.get("from_addr") or m.get("name") or k)))[:40])
+            G.add_node(nid[k], kind="case", label=("%s%s" % ("! " if k in bad else "", (m.get("from_addr") or m.get("name") or k)))[:40])
     for e in thr.get("edges", []):
         if e["source"] not in keys:
             continue
-        tgt = e["target"] or "missing:" + str(e["target_id"])
+        tgt = nid.get(e["target"]) if e["target"] else "missing:" + str(e["target_id"])
         if tgt not in G:
-            G.add_node(tgt, kind="semantic", label="missing " + str(e["target_id"])[:28])
-        G.add_edge(e["source"], tgt, rel="%s (%s %.2f)" % (e["type"].replace("_", " "), e["header"], e["confidence"]))
+            G.add_node(tgt, kind="semantic", label=("unavailable " if e["type"] == "missing_parent" else "ambiguous ") + str(e["target_id"])[:28])
+        u = nid[e["source"]]
+        if not G.has_edge(u, tgt):
+            G.add_edge(u, tgt, rel="%s (%s, %.2f)" % (e["type"].replace("_", " "), e["header"], e["confidence"]))
     return G
+
+
+def _c(v):
+    try:
+        from md_export import md_cell
+        return md_cell(v)
+    except Exception:
+        return str(v).replace("|", "/").replace("\n", " ").replace("`", "'")
 
 
 def thread_md(thr, scan_id=None, limit=40):
@@ -458,27 +503,27 @@ def thread_md(thr, scan_id=None, limit=40):
                "_Observed = quoted from original headers (evidence TE#). Nothing below is inferred from subject, sender or domain similarity. "
                "Thread findings never change the threat score._", ""]
         for c in convs:
-            out += ["### %s - %s" % (c["id"], (c["subject"] or "(no subject)").replace("|", "/")[:80]), "",
+            out += ["### %s - %s" % (c["id"], _c((c["subject"] or "(no subject)")[:80])), "",
                     "- Root: %s" % (c["root"] and "%s (%s)" % (c["root"], c["messages"][c["root"]].get("msg_id")) or "not in the uploaded set"),
                     "- Messages: %d (duplicates merged: %d) - orphaned: %d - missing parents: %d" % (c["size"], c["duplicates"], len(c["orphans"]), len(c["missing_parents"])),
-                    "- Participants: " + (", ".join("%s%s" % (p["address"], " (%s)" % p["display"] if p["display"] else "") for p in c["participants"][:20]) or "n/a"), "",
+                    "- Participants: " + _c(", ".join("%s%s" % (p["address"], " (%s)" % p["display"] if p["display"] else "") for p in c["participants"][:20]) or "n/a"), "",
                     "| # | Message | From | Date (as sent) | Parent |", "|---|---|---|---|---|"]
             par = {e["source"]: e for e in thr["edges"]}
             for i, k in enumerate(c["sequence"][:limit], 1):
                 m, e = c["messages"][k], par.get(k)
-                out.append("| %d | %s | %s | %s | %s |" % (i, k, str(m.get("from_addr") or "-").replace("|", "/"), str(m.get("date_raw") or "-").replace("|", "/")[:40],
+                out.append("| %d | %s | %s | %s | %s |" % (i, k, _c(m.get("from_addr") or "-"), _c(str(m.get("date_raw") or "-")[:40]),
                                                             ("%s (%s, TE:%s)" % (e["target"] or "unavailable", e["type"], ",".join(e["evidence"]))) if e else "root"))
             fs = [f for f in thr["findings"] if f.get("conversation") == c["id"]]
             if fs:
                 out += ["", "| Finding | Category | Confidence | Evidence | Explanation |", "|---|---|---|---|---|"]
                 for f in fs[:limit]:
                     out.append("| %s %s | %s | %.2f | %s | %s |" % (f["id"], f["code"], f["category"].replace("_", " "), f["confidence"],
-                                                                    ",".join(f["evidence"]), f["explanation"].replace("|", "/")))
+                                                                    ",".join(f["evidence"]), _c(f["explanation"])))
             ids = {x for f in fs for x in f["evidence"]} | {x for e in thr["edges"] if e.get("conversation") == c["id"] for x in e["evidence"]}
             ev = [e for e in thr["evidence"] if e["id"] in ids]
             if ev:
-                out += ["", "| Evidence | Message | Header | Original value |", "|---|---|---|---|"]
-                out += ["| %s | %s | %s | `%s` |" % (e["id"], e["message"], e["header"], e["value"].replace("`", "'").replace("|", "/").replace("\n", " ")) for e in ev[:limit * 2]]
+                out += ["", "| Evidence | Message | Header | Register ids | Original value |", "|---|---|---|---|---|"]
+                out += ["| %s | %s | %s | %s | `%s` |" % (e["id"], e["message"], e["header"], ",".join(e.get("register_ids") or []) or "-", _c(e["value"]).replace("`", "'")) for e in ev[:limit * 2]]
             out.append("")
         out += ["_Limitations: " + " ".join(thr.get("limitations", [])[:3]) + "_", ""]
         return out

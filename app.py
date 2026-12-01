@@ -15147,7 +15147,14 @@ if active_panel == "Forensic Report":
             try:
                 _num_head(9, "Email Thread Reconstruction", "#38bdf8",
                           "Conversation-level view from Message-ID / In-Reply-To / References \u00b7 never changes the score")
-                _thr = thread_reconstruction.reconstruct([r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r])
+                _thr_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r][:thread_reconstruction.MAX_EMAILS]
+                _thr_sig = tuple(sorted(str(r.get("scan_id") or id(r)) for r in _thr_cases))   # recompute only when the case set changes
+                _thr_cached = st.session_state.get("thread_reconstruction_cache")
+                if isinstance(_thr_cached, tuple) and _thr_cached[0] == _thr_sig:
+                    _thr = _thr_cached[1]
+                else:
+                    _thr = thread_reconstruction.reconstruct(_thr_cases)
+                    st.session_state["thread_reconstruction_cache"] = (_thr_sig, _thr)
                 st.session_state["thread_reconstruction"] = _thr
                 thread_ui.render(st, _thr, key="thr_" + str(sel_hash)[:16], table=lambda _df: _render_polished_table(tone="#38bdf8", df=_df),
                                  draw_graph=lambda _g: st.plotly_chart(_render_correlation_figure(_g, height=420), width="stretch",

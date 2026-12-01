@@ -15,6 +15,7 @@ def _tree_lines(thr, conv):
     for e in thr["edges"]:
         if e.get("conversation") == conv["id"]:
             kids.setdefault(e["target"] or "missing:" + str(e["target_id"]), []).append(e["source"])
+    order = {k: i for i, k in enumerate(conv["sequence"])}
     out, seen = [], set()
 
     def walk(k, depth):
@@ -22,12 +23,13 @@ def _tree_lines(thr, conv):
             return
         seen.add(k)
         m = conv["messages"].get(k, {})
-        label = ("[unavailable] " + k[8:]) if k.startswith("missing:") else "%s  %s  %s" % (k, m.get("from_addr") or "-", m.get("date_raw") or "no date")
+        label = ("[not in uploaded set] " + k[8:]) if k.startswith("missing:") else "%s  %s  %s" % (k, m.get("from_addr") or "-", m.get("date_raw") or "no date")
         out.append("%s%s" % ("    " * depth + ("\u2514\u2500 " if depth else ""), label))
-        for c in sorted(kids.get(k, []), key=lambda x: (conv["sequence"].index(x) if x in conv["sequence"] else 9999, x)):
+        for c in sorted(kids.get(k, []), key=lambda x: (order.get(x, 9999), x)):
             walk(c, depth + 1)
 
-    tops = [k for k in conv["sequence"] if not any(e["source"] == k for e in thr["edges"])]
+    has_parent = {e["source"] for e in thr["edges"]}
+    tops = [k for k in conv["sequence"] if k not in has_parent]
     tops += ["missing:" + i for i in conv["missing_parents"]]
     for t in tops:
         walk(t, 0)
@@ -55,10 +57,15 @@ def render(st, thr, key, table, draw_graph=None):
         table(pd.DataFrame([{"Conversation": x["id"], "Subject": x["subject"][:70] or "(none)", "Messages": x["size"], "Duplicates": x["duplicates"],
                              "Root": x["root"] or "not uploaded", "Orphans": len(x["orphans"]), "Branches": x["branches"],
                              "Participants": len(x["participants"])} for x in convs[:100]]))
+        if thr.get("findings_truncated"):
+            st.warning("Finding list truncated at %d entries." % tr.MAX_FINDINGS)
         st.caption(" ".join(thr.get("limitations", [])[:2]))
         return
     labels = {x["id"]: "%s \u00b7 %s \u00b7 %d msg" % (x["id"], (x["subject"] or "(no subject)")[:40], x["size"]) for x in convs}
-    if view in ("Thread explorer", "Thread graph") and convs:
+    if view in ("Thread explorer", "Thread graph") and not convs:
+        st.caption("No conversations to display.")
+        return
+    if view in ("Thread explorer", "Thread graph"):
         sel = st.selectbox("Conversation", list(labels), format_func=labels.get, key=key + "_conv")
         conv = next(x for x in convs if x["id"] == sel)
     if view == "Thread explorer":
@@ -83,7 +90,7 @@ def render(st, thr, key, table, draw_graph=None):
                                  "Confidence": "%.2f" % f["confidence"], "Evidence": ", ".join(f["evidence"]), "Why": f["explanation"]} for f in shown]))
         st.caption("Suspicious means worth review, not malicious. Findings never alter any scan score or verdict.")
     elif view == "Evidence":
-        table(pd.DataFrame([{"Evidence": x["id"], "Message": x["message"], "Scan": x["name"], "Header": x["header"], "Original value": x["value"]}
+        table(pd.DataFrame([{"Evidence": x["id"], "Message": x["message"], "Scan": x["name"], "Header": x["header"], "Register ids": ", ".join(x.get("register_ids") or []) or "-", "Original value": x["value"]}
                             for x in (thr.get("evidence") or [])[:500]]))
         edges = thr.get("edges") or []
         if edges:

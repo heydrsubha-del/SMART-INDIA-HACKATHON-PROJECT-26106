@@ -288,7 +288,7 @@ def parse_eml(data):
         "message_id": head("Message-ID"),
         # Phase 8 (additive, raw values preserved for thread reconstruction)
         "message_ids": _all_heads(msg, "Message-ID"),
-        "in_reply_to": head("In-Reply-To"),
+        "in_reply_to": " ".join(_all_heads(msg, "In-Reply-To")),
         "references": " ".join(_all_heads(msg, "References")),
         "sender": parseaddr(head("Sender"))[1],
         "cc": ", ".join(a for _, a in getaddresses([head("Cc")]) if a),
