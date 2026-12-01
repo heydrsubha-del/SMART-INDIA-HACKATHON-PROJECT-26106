@@ -7,7 +7,7 @@ Contract (covered by test_operator_shared_intel.py):
     non-anonymous session, and a configured project. No automatic or background calls exist anywhere in this module.
   * A submission is rebuilt from allow-listed categorical tags only: no raw email, scan id, evidence ids, HMAC tokens, domains, IPs,
     URLs, addresses or exact timestamps (only an ISO week). No contributor identifier is sent; the server derives its own
-    private reference (see supabase/proposals/20261129_operator_shared_intel.sql).
+    private reference (see supabase/proposals/20261202_operator_shared_intel.sql).
   * Submissions land in QUARANTINE. Only rows a reviewer approved are ever fetched, and the client re-validates and drops anything
     that is not an approved, schema-valid record. Unreviewed data never enters matching.
   * Shared matches are capped at "probable common operator" (one reviewed fingerprint cannot corroborate itself) and never carry

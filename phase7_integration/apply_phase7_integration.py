@@ -22,7 +22,7 @@ PREREQ = ["attack_dna.py", "campaign_intel.py", "entity_graph.py", "investigatio
           "tor_check.py", "analyzer.py", "app.py", "contribution_client.py", "shared_intel_client.py"]
 NEW_FILES = ["operator_profiles.py", "operator_detection.py", "operator_detection_store.py", "operator_shared_intel.py", "operator_detection_ui.py",
              "operator_test_support.py", "test_operator_profiles.py", "test_operator_detection.py", "test_operator_shared_intel.py", "test_phase7_integration_script.py",
-             "supabase/proposals/20261129_operator_shared_intel.sql", "supabase/proposals/20261129_operator_shared_intel_ROLLBACK.sql"]
+             "supabase/proposals/20261202_operator_shared_intel.sql", "supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql"]
 
 
 def inc(name):

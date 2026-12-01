@@ -96,8 +96,8 @@ class OffByDefault(S.IsolatedDB):
         for v in ("", "0", "false", "no", "off", "junk"):
             with mock.patch.dict(os.environ, {FLAG: v}):
                 self.assertFalse(SH.enabled(), v)
-        sql = _read("supabase/proposals/20261129_operator_shared_intel.sql")
-        self.assertIn("PROPOSAL ONLY", sql.splitlines()[0])
+        sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        self.assertIn("REVISED DRAFT", sql.splitlines()[0])
 
     def test_local_migration_is_prepared_but_not_applied(self):
         path = "supabase/migrations/20261201193730_operator_shared_intel.sql"
