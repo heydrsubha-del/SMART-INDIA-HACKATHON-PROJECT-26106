@@ -377,7 +377,7 @@ def thread_section_md(result, thread):
         return []
 
 
-def scan_evidence_md(result, thread=None):
+def _scan_evidence_core(result):
     """Markdown lines for the scanner evidence register and machine findings ([] for a result without a register).
     Evidence is defined once here; other sections reference IDs. NEVER raises: a malformed register is reported as such and
     rendered from its well-formed parts only, so a bad register cannot break (or hide) the rest of a report."""
@@ -399,9 +399,19 @@ def scan_evidence_md(result, thread=None):
         out += ["### Machine findings", ""] + (ia.findings_table_md(fnd, reg) if fnd else ["_No structured machine findings were recorded._"])
         out += ["", "### Evidence", ""] + (ia.evidence_table_md(reg) if reg else ["_No evidence was recorded for this scan._"])
         out += ["", ia.EVIDENCE_LEGEND, ""] + availability_md(reg)
-        return out + campaign_intel_md(result) + entity_graph_md(result) + thread_section_md(result, thread)
+        return out + campaign_intel_md(result) + entity_graph_md(result)
     except Exception as exc:
         return head + ["> **Evidence register could not be rendered** (%s). It is unverified; scores and verdicts are unaffected." % type(exc).__name__, ""]
+
+
+def scan_evidence_md(result, thread=None):
+    """Evidence register section (unchanged behaviour) followed by the Phase 8 thread section. The thread section is rendered
+    independently: a missing or malformed register cannot suppress it and it can never raise."""
+    try:
+        core = _scan_evidence_core(result)
+    except Exception:
+        core = []
+    return core + thread_section_md(result, thread)
 
 
 def build_report(result, raw=None, analyst="SIH26106 automated triage"):

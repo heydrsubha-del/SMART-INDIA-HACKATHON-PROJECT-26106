@@ -15,6 +15,8 @@ as supporting context (header_analysis already computed them).
 
 Entry points: reconstruct(cases) -> dict, thread_md(thr, scan_id), to_digraph(thr, conversation_id).
 """
+import hashlib
+import json
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -28,6 +30,8 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
+ENGINE_VERSION = "8.3"
+_SCANID_RE = re.compile(r"^SC-[0-9a-f]{32}$")
 CATS = ("confirmed_structural", "suspicious", "normal_client_behaviour", "insufficient_evidence")
 
 
@@ -114,7 +118,8 @@ def _node(i, r):
            if isinstance(e, dict) and isinstance(e.get("id"), str)][:300]
     h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
     return {
-        "idx": i, "scan_id": str(r.get("scan_id") or ""), "name": str(r.get("name") or "message-%d" % (i + 1)),
+        "idx": i, "scan_id": str(r.get("scan_id") or ""),
+        "ident": str(r.get("scan_id")) if _SCANID_RE.match(str(r.get("scan_id") or "")) else None, "name": str(r.get("name") or "message-%d" % (i + 1)),
         "msg_id": mids[0] if mids else None, "all_ids": mids, "msg_id_raw": [_ws(m) for m in mids_raw[:5]],
         "in_reply_to": extract_ids(irt_raw), "references": extract_ids(ref_raw),
         "irt_raw": _ws(irt_raw)[:500], "ref_raw": _ws(ref_raw)[:1500], "register": reg,
@@ -147,21 +152,48 @@ class _UF:
             self.p[max(ra, rb)] = min(ra, rb)    # deterministic representative
 
 
+def input_fingerprint(cases):
+    """Deterministic SHA-256 over every field reconstruct() reads, for session-cache invalidation. Not random, not time based."""
+    rows = []
+    for r in (cases or []):
+        if not isinstance(r, dict) or "error" in r:
+            continue
+        p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
+        h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
+        ch = [x for x in (p.get("received_chain") or []) if isinstance(x, str)]
+        reg = [(str(e.get("id")), str(e.get("source_reference") or "")[:80]) for e in (r.get("evidence_register") or [])[:300] if isinstance(e, dict)]
+        cm = r.get("campaign_matches")
+        rows.append([str(r.get("scan_id") or ""), str(r.get("name") or ""),
+                     [str(x)[:300] for x in (p.get("message_ids") or [p.get("message_id")])], str(p.get("in_reply_to") or "")[:600],
+                     str(p.get("references") or "")[:2000], str(p.get("date") or ""), str(p.get("from_addr") or ""), str(p.get("from_display") or ""),
+                     str(p.get("reply_to") or ""), str(p.get("sender") or ""), str(p.get("return_path") or ""), str(p.get("to") or "")[:500],
+                     str(p.get("cc") or "")[:500], str(p.get("subject") or "")[:300], (ch[0][:300], ch[-1][:300]) if ch else None,
+                     [str(h.get(k) or "") for k in ("spf", "dkim", "dmarc")], reg, cm.get("status") if isinstance(cm, dict) else None,
+                     r.get("score"), r.get("level")])
+    rows.sort(key=lambda x: json.dumps(x, sort_keys=True, default=str))
+    blob = json.dumps([ENGINE_VERSION, MAX_EMAILS, rows], sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+
+
 def reconstruct(cases, now=None):
     """cases: iterable of analyzer result dicts (never mutated). Deterministic apart from the observation timestamp."""
     now = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
     src = [r for r in (cases or []) if isinstance(r, dict) and "error" not in r]
-    truncated = len(src) > MAX_EMAILS
-    nodes = [_node(i, r) for i, r in enumerate(src[:MAX_EMAILS])]
+    input_count = len(src)
+    truncated = input_count > MAX_EMAILS
+    if truncated:                                   # deterministic selection, independent of caller order
+        src = sorted(src, key=lambda r: (str(r.get("scan_id") or ""), str(r.get("name") or "")))[:MAX_EMAILS]
+    nodes = [_node(i, r) for i, r in enumerate(src)]
     # Stable order independent of upload / insertion order.
     nodes.sort(key=lambda n: (n["msg_id"] or "~", n["scan_id"], n["name"]))
     for k, n in enumerate(nodes):
         n["key"] = "M%d" % (k + 1)
-    thr = {"emails": len(nodes), "truncated": truncated, "conversations": [], "findings": [], "edges": [],
+    thr = {"emails": len(nodes), "input_count": input_count, "processed": len(nodes), "limit": MAX_EMAILS, "truncated": truncated, "conversations": [], "findings": [], "edges": [],
            "evidence": [], "orphans": [], "missing_messages": [], "limitations": [
                "Relationships come only from Message-ID, In-Reply-To and References headers; subject, sender and domain never link messages.",
                "Messages not uploaded cannot be seen: a missing parent is reported as unavailable, not as tampering.",
                "Date/Received chronology depends on sender-controlled headers and server clocks; it is not proof of authorship order.",
+               "Duplicate detection relies on the scan id (SHA-256 of the original bytes): copies of one message with different transport headers are NOT merged and are reported as an ambiguous Message-ID.",
                "Cc/Bcc recipients are not retained by the parser, so 'unexpected participant' findings are low confidence."]}
     if not nodes:
         return thr
@@ -223,28 +255,39 @@ def reconstruct(cases, now=None):
                 F("in_reply_to_not_last_reference", "normal_client_behaviour", "info", [n], "In-Reply-To", refs_, 0.4,
                   "The direct parent is present in References but is not its last entry (a reply to an earlier message in the chain, "
                   "or a client that reorders References). Both headers still agree on the ancestry.")
-    for mid, group in sorted(by_id.items()):
-        if len(group) > 1:
-            same = len({(g["from_addr"], norm_subject(g["subject"]), g["date_raw"]) for g in group}) == 1
-            refs = [E(g, "Message-ID", mid) for g in group]
-            if same:
-                F("duplicate_message", "normal_client_behaviour", "info", group, "Message-ID", refs, 0.8,
-                  "The same message was supplied more than once (identical Message-ID, sender, subject and Date); it is merged as one node.")
-            else:
-                F("message_id_collision", "confirmed_structural", "high", group, "Message-ID", refs, 0.9,
-                  "Different messages (different sender, subject or Date) share one Message-ID. Identifiers are meant to be unique; "
-                  "this can be a forged reply or a faulty generator, and the headers alone cannot say which.")
-
-    # canonical node per id (first by stable order); duplicates collapse into it
-    # Identical re-uploads collapse into one node; DIFFERENT messages sharing an id are never merged and the id is ambiguous.
+    # Identity: result["scan_id"] is the SHA-256 of the ORIGINAL BYTES (investigation_agent.scan_id_for). Equal valid scan ids prove
+    # byte-identical messages. Nothing weaker (From/Subject/Date, body text) is accepted as proof; no content hash is invented.
+    # Different or unavailable fingerprints under one Message-ID => the id is AMBIGUOUS and every message stays a separate node.
     canon, dup_of, ambiguous = {}, {}, set()
-    for mid, g in by_id.items():
-        sigs = {(x["from_addr"], norm_subject(x["subject"]), x["date_raw"]) for x in g}
-        if len(sigs) == 1:
-            canon[mid] = g[0]
-            dup_of.update({x["key"]: g[0] for x in g[1:]})
+    for mid, group in sorted(by_id.items()):
+        first_by_ident, uniq_nodes = {}, []
+        for g in group:
+            if g["ident"] and g["ident"] in first_by_ident:
+                dup_of[g["key"]] = first_by_ident[g["ident"]]
+            else:
+                if g["ident"]:
+                    first_by_ident[g["ident"]] = g
+                uniq_nodes.append(g)
+        if len(group) > len(uniq_nodes):
+            F("duplicate_message", "normal_client_behaviour", "info", group, "Message-ID", [E(g, "Message-ID", mid) for g in group], 0.9,
+              "The same file (identical SHA-256 of the original bytes) was supplied more than once; it is merged as one node.")
+        if len(uniq_nodes) == 1:
+            canon[mid] = uniq_nodes[0]
+            continue
+        ambiguous.add(mid)
+        refs = [E(g, "Message-ID", mid) for g in uniq_nodes]
+        differ = len({(g["from_addr"], norm_subject(g["subject"]), g["date_raw"]) for g in uniq_nodes}) > 1
+        if differ:
+            F("message_id_collision", "confirmed_structural", "high", uniq_nodes, "Message-ID", refs, 0.9,
+              "Messages with different sender, subject or Date share one Message-ID. Identifiers are meant to be unique; this can be a forged "
+              "reply or a faulty generator. The messages are kept separate and the id is treated as ambiguous.")
+        elif all(g["ident"] for g in uniq_nodes):
+            F("message_id_shared_content_differs", "suspicious", "medium", uniq_nodes, "Message-ID", refs, 0.5,
+              "Several files share one Message-ID and agree on sender, subject and Date, but their bytes differ. They may be copies of one message "
+              "saved with different transport headers, or different messages; identity cannot be established, so they are not merged.")
         else:
-            ambiguous.add(mid)
+            F("message_id_identity_unverifiable", "insufficient_evidence", "low", uniq_nodes, "Message-ID", refs, 0.4,
+              "Several messages share one Message-ID and at least one has no content fingerprint, so identity cannot be shown. Kept separate.")
 
     # ---- B. parent resolution ------------------------------------------------------------------------
     edges, parent, missing = [], {}, {}
@@ -285,6 +328,7 @@ def reconstruct(cases, now=None):
         parent[n["key"]] = ("node", tgt["key"])
         edge(typ, n, pid, tgt, hdr, refs + [E(tgt, "Message-ID", pid)], conf)
     # cycles
+    conflict = {}
     bykey = {n["key"]: n for n in nodes}
     for k in sorted(parent):
         seen, cur = [k], k
@@ -296,17 +340,22 @@ def reconstruct(cases, now=None):
                   [E(bykey[c], "Message-ID", bykey[c]["msg_id"] or "") for c in cyc], 0.95,
                   "The reply relationships form a loop (A replies to B and B, directly or indirectly, replies to A).")
                 for c in cyc:
-                    parent.pop(c, None)
+                    conflict[c] = parent.pop(c)
                 break
             seen.append(cur)
             if len(seen) > MAX_EMAILS:
                 break
-    edges = [e for e in edges if e["source"] in parent]      # drop edges of cycle members
+    for e in edges:                                   # cycle members keep their (contradictory) edge, labelled as such
+        if e["source"] in conflict:
+            e["type"], e["confidence"] = "conflicting_relationship", 0.2
+    edges = [e for e in edges if e["source"] in parent or e["source"] in conflict]
 
     # ---- C. conversation grouping (header links only) ------------------------------------------------
     uf = _UF()
     for n in nodes:
         uf.find(dup_of[n["key"]]["key"] if n["key"] in dup_of else n["key"])
+    for k, (kind, v) in conflict.items():
+        uf.union(k, v[1])
     for k, (kind, v) in parent.items():
         uf.union(k, v if kind == "node" else ("missing:" if kind == "missing" else "ambiguous:") + v)
     for n in nodes:                                   # shared References root also ties orphans together
@@ -431,7 +480,7 @@ def reconstruct(cases, now=None):
         convs.append({
             "id": cid, "size": len(uniq), "duplicates": len(members) - len(uniq),
             "root": roots[0]["key"] if roots else None, "roots": [r["key"] for r in roots],
-            "missing_parents": miss_ids, "orphans": [o["key"] for o in orphans],
+            "missing_parents": miss_ids, "ambiguous_parents": sorted({parent[m["key"]][1] for m in orphans if parent[m["key"]][0] == "ambiguous"}), "orphans": [o["key"] for o in orphans],
             "sequence": [m["key"] for m in ordered],
             "branches": sum(1 for k in keys if child_count.get(k, 0) > 1),
             "participants": [{"address": a, "display": d} for a, d in participants],
@@ -461,25 +510,33 @@ def parent_hdr(m):
 
 
 def to_digraph(thr, conversation_id=None):
-    """NetworkX DiGraph in the shape correlate.graph_figure() draws (node kind 'case'/'semantic', edge 'rel')."""
+    """NetworkX DiGraph in the shape correlate.graph_figure() draws. Node id = the unique stable message key (M#); scan id and
+    Message-ID are attributes, so missing/duplicated scan ids can never collapse nodes. Unavailable, ambiguous and resolved
+    parents are distinct node kinds (semantic / infra / case) and conflicting edges carry their own label."""
     import networkx as nx
     G = nx.DiGraph()
     convs = [c for c in (thr or {}).get("conversations", []) if conversation_id in (None, c["id"])]
     keys = {k for c in convs for k in c["keys"]}
     bad = {m for f in (thr or {}).get("findings", []) if f["category"] in ("confirmed_structural", "suspicious") for m in f["messages"]}
-    nid = {k: (m.get("scan_id") or k) for c in convs for k, m in c["messages"].items()}
     for c in convs:
         for k, m in c["messages"].items():
-            G.add_node(nid[k], kind="case", label=("%s%s" % ("! " if k in bad else "", (m.get("from_addr") or m.get("name") or k)))[:40])
-    for e in thr.get("edges", []):
+            G.add_node(k, kind="case", label=("%s%s" % ("! " if k in bad else "", (m.get("from_addr") or m.get("name") or k)))[:40],
+                       scan_id=m.get("scan_id") or "", message_id=m.get("msg_id") or "")
+    for e in (thr or {}).get("edges", []):
         if e["source"] not in keys:
             continue
-        tgt = nid.get(e["target"]) if e["target"] else "missing:" + str(e["target_id"])
-        if tgt not in G:
-            G.add_node(tgt, kind="semantic", label=("unavailable " if e["type"] == "missing_parent" else "ambiguous ") + str(e["target_id"])[:28])
-        u = nid[e["source"]]
-        if not G.has_edge(u, tgt):
-            G.add_edge(u, tgt, rel="%s (%s, %.2f)" % (e["type"].replace("_", " "), e["header"], e["confidence"]))
+        if e["target"]:
+            tgt = e["target"]
+        elif e["type"] == "ambiguous_parent":
+            tgt = "ambiguous:" + str(e["target_id"])
+            if tgt not in G:
+                G.add_node(tgt, kind="infra", label="AMBIGUOUS " + str(e["target_id"])[:26], scan_id="", message_id=str(e["target_id"]))
+        else:
+            tgt = "missing:" + str(e["target_id"])
+            if tgt not in G:
+                G.add_node(tgt, kind="semantic", label="not uploaded " + str(e["target_id"])[:24], scan_id="", message_id=str(e["target_id"]))
+        if not G.has_edge(e["source"], tgt):
+            G.add_edge(e["source"], tgt, rel="%s (%s, %.2f)" % (e["type"].replace("_", " "), e["header"], e["confidence"]))
     return G
 
 
@@ -499,7 +556,11 @@ def thread_md(thr, scan_id=None, limit=40):
         convs = [c for c in thr["conversations"] if not scan_id or any(m.get("scan_id") == scan_id for m in c["messages"].values())]
         if not convs:
             return []
-        out = ["", "## Email Thread Reconstruction", "",
+        out = ["", "## Email Thread Reconstruction", ""]
+        if thr.get("truncated"):
+            out += ["> **Processing limit reached:** %d of %d supplied emails were reconstructed (limit %d); the rest were not analysed." % (
+                thr.get("processed", 0), thr.get("input_count", 0), thr.get("limit", MAX_EMAILS)), ""]
+        out += [
                "_Observed = quoted from original headers (evidence TE#). Nothing below is inferred from subject, sender or domain similarity. "
                "Thread findings never change the threat score._", ""]
         for c in convs:

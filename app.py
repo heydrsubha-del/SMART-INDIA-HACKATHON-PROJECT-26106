@@ -15147,8 +15147,8 @@ if active_panel == "Forensic Report":
             try:
                 _num_head(9, "Email Thread Reconstruction", "#38bdf8",
                           "Conversation-level view from Message-ID / In-Reply-To / References \u00b7 never changes the score")
-                _thr_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r][:thread_reconstruction.MAX_EMAILS]
-                _thr_sig = tuple(sorted(str(r.get("scan_id") or id(r)) for r in _thr_cases))   # recompute only when the case set changes
+                _thr_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r]   # FULL list: the engine applies and reports its own limit
+                _thr_sig = thread_reconstruction.input_fingerprint(_thr_cases)   # deterministic hash of every threading-relevant field
                 _thr_cached = st.session_state.get("thread_reconstruction_cache")
                 if isinstance(_thr_cached, tuple) and _thr_cached[0] == _thr_sig:
                     _thr = _thr_cached[1]

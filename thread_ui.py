@@ -14,28 +14,35 @@ def _tree_lines(thr, conv):
     kids = {}
     for e in thr["edges"]:
         if e.get("conversation") == conv["id"]:
-            kids.setdefault(e["target"] or "missing:" + str(e["target_id"]), []).append(e["source"])
+            pre = "" if e["target"] else ("ambiguous:" if e["type"] == "ambiguous_parent" else "missing:")
+            kids.setdefault(e["target"] or pre + str(e["target_id"]), []).append(e)
     order = {k: i for i, k in enumerate(conv["sequence"])}
     out, seen = [], set()
+    tag = {"in_reply_to": "resolved", "references_tail": "resolved via References", "conflicting_relationship": "CONFLICT (loop)"}
 
-    def walk(k, depth):
+    def walk(k, depth, how):
         if k in seen or len(out) > 300 or depth > 60:
             return
         seen.add(k)
         m = conv["messages"].get(k, {})
-        label = ("[not in uploaded set] " + k[8:]) if k.startswith("missing:") else "%s  %s  %s" % (k, m.get("from_addr") or "-", m.get("date_raw") or "no date")
-        out.append("%s%s" % ("    " * depth + ("\u2514\u2500 " if depth else ""), label))
-        for c in sorted(kids.get(k, []), key=lambda x: (order.get(x, 9999), x)):
-            walk(c, depth + 1)
+        if k.startswith("missing:"):
+            label = "[parent not in uploaded data] " + k[8:]
+        elif k.startswith("ambiguous:"):
+            label = "[AMBIGUOUS parent id - claimed by several different messages] " + k[10:]
+        else:
+            label = "%s  %s  %s" % (k, m.get("from_addr") or "-", m.get("date_raw") or "no date")
+        out.append("%s%s%s" % ("    " * depth + ("\u2514\u2500 " if depth else ""), label, ("  <%s>" % how) if how else ""))
+        for e in sorted(kids.get(k, []), key=lambda x: (order.get(x["source"], 9999), x["source"])):
+            walk(e["source"], depth + 1, tag.get(e["type"], e["type"].replace("_", " ")))
 
     has_parent = {e["source"] for e in thr["edges"]}
     tops = [k for k in conv["sequence"] if k not in has_parent]
-    tops += ["missing:" + i for i in conv["missing_parents"]]
+    tops += ["ambiguous:" + i for i in conv.get("ambiguous_parents", [])] + ["missing:" + i for i in conv["missing_parents"]]
     for t in tops:
-        walk(t, 0)
+        walk(t, 0, "root" if not t.split(":")[0] in ("missing", "ambiguous") else "")
     for k in conv["sequence"]:
         if k not in seen:
-            walk(k, 0)
+            walk(k, 0, "")
     return out
 
 
@@ -45,7 +52,8 @@ def render(st, thr, key, table, draw_graph=None):
         st.caption("No analysed emails in this session yet. Thread reconstruction needs at least two messages.")
         return
     if thr.get("truncated"):
-        st.warning("Only the first %d emails were reconstructed (processing limit)." % tr.MAX_EMAILS)
+        st.warning("Processing limit reached: %d of %d supplied emails were reconstructed (limit %d). The rest were not analysed." % (
+            thr.get("processed", 0), thr.get("input_count", 0), thr.get("limit", tr.MAX_EMAILS)))
     convs = thr.get("conversations") or []
     c = thr.get("counts") or {}
     view = st.radio("Conversation view", VIEWS, horizontal=True, key=key + "_view", label_visibility="collapsed")
@@ -55,7 +63,7 @@ def render(st, thr, key, table, draw_graph=None):
         a, b, d = st.columns(3)
         a.metric("Orphaned messages", c.get("orphans", 0)); b.metric("Structural inconsistencies", c.get("confirmed_structural", 0)); d.metric("Suspicious patterns", c.get("suspicious", 0))
         table(pd.DataFrame([{"Conversation": x["id"], "Subject": x["subject"][:70] or "(none)", "Messages": x["size"], "Duplicates": x["duplicates"],
-                             "Root": x["root"] or "not uploaded", "Orphans": len(x["orphans"]), "Branches": x["branches"],
+                             "Root": x["root"] or "not uploaded", "Orphans": len(x["orphans"]), "Ambiguous parents": len(x.get("ambiguous_parents", [])), "Branches": x["branches"],
                              "Participants": len(x["participants"])} for x in convs[:100]]))
         if thr.get("findings_truncated"):
             st.warning("Finding list truncated at %d entries." % tr.MAX_FINDINGS)
