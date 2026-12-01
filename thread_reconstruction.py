@@ -29,7 +29,7 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
-ENGINE_VERSION = "8.5"
+ENGINE_VERSION = "8.6"
 # Verified against investigation_agent.scan_id_for(): "SC-" + the FIRST 32 hex chars (128 bits) of the SHA-256 of the original bytes, or ""
 # when no bytes were available. It is a TRUNCATED digest, never described as a full SHA-256. analyzer.py stores "" on failure; nothing else
 # (no random, name-based or timestamp fallback) produces a scan id. Anything not matching this exact shape is treated as "no fingerprint".
@@ -141,20 +141,41 @@ _CANON_ORDER = ("scan_id", "name", "message_ids", "in_reply_to", "references", "
                 "return_path", "to", "cc", "subject", "rx", "auth", "register", "campaign", "score", "level")
 
 
-def _feed(h, v):
-    """Length-prefixed, type-tagged streaming hash input: unambiguous framing, no large intermediate serialisation."""
+def _feed(h, v, _depth=0):
+    """Length-prefixed, type-tagged streaming hash input: unambiguous framing, no large intermediate serialisation, and no dependence
+    on memory addresses or arbitrary object representations. bool is tested before int (bool subclasses int)."""
     if v is None:
         h.update(b"N;")
+    elif isinstance(v, bool):
+        h.update(b"B1;" if v else b"B0;")
     elif isinstance(v, str):
         b = v.encode("utf-8", "surrogatepass")
         h.update(b"S%d:" % len(b)); h.update(b)
-    elif isinstance(v, (list, tuple)):
+    elif isinstance(v, int):
+        t = str(v).encode("ascii")
+        h.update(b"I%d:" % len(t)); h.update(t)
+    elif isinstance(v, float):
+        if v != v:
+            t = b"nan"
+        elif v in (float("inf"), float("-inf")):
+            t = b"inf" if v > 0 else b"-inf"
+        else:
+            t = (0.0 if v == 0 else v).hex().encode("ascii")      # exact, locale-free; -0.0 and 0.0 hash alike
+        h.update(b"F%d:" % len(t)); h.update(t)
+    elif isinstance(v, (bytes, bytearray)):
+        h.update(b"Y%d:" % len(v)); h.update(bytes(v))
+    elif isinstance(v, (list, tuple)) and _depth < 8:
         h.update(b"L%d:" % len(v))
         for x in v:
-            _feed(h, x)
-    else:
-        b = repr(v).encode("utf-8", "replace")
-        h.update(b"V%d:" % len(b)); h.update(b)
+            _feed(h, x, _depth + 1)
+    elif isinstance(v, dict) and _depth < 8:
+        items = sorted(((str(k), x) for k, x in v.items()), key=lambda kv: kv[0])
+        h.update(b"D%d:" % len(items))
+        for k, x in items:
+            _feed(h, k, _depth + 1); _feed(h, x, _depth + 1)
+    else:                                   # unsupported type or nesting too deep: tag by type NAME only (never repr/id)
+        t = type(v).__name__.encode("ascii", "replace")
+        h.update(b"U%d:" % len(t)); h.update(t)
 
 
 def _canon_digest(c):
