@@ -332,7 +332,7 @@ class ProposalSql(unittest.TestCase):
             self.assertIn("set search_path = ''", d)
 
     def test_reviewer_only_approval_and_approved_only_read(self):
-        self.assertIn("if not private.is_admin() then raise exception 'blocked'", self.sql)
+        self.assertIn("if auth.uid() is null or not private.is_admin() then raise exception 'blocked'", self.sql)
         self.assertIn("where status = 'approved'", self.sql)
         self.assertRegex(self.sql, r"status text not null default 'pending'")
         self.assertIn("is_anonymous()", self.sql)
