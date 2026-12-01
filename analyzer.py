@@ -27,6 +27,7 @@ import risk
 
 import investigation_agent                       # evidence vocabulary + scanner evidence builder (stdlib-only module)
 import campaign_intel                          # Phase 3: campaign intelligence (pure, derived from Phase 2 data)
+import operator_detection                       # Phase 7: common operator detection (local, deterministic, fail-soft)
 import entity_graph                            # Phase 4: session-scoped, evidence-linked entity graph (derived from this result)
 import attack_dna                                # Phase 2: campaign fingerprinting (pure feature extraction + local-only storage)
 from classifier import load_or_train, predict
@@ -247,6 +248,12 @@ def analyze_email(raw, name="uploaded", pipe=None):
         result["entity_graph"] = entity_graph.build_entity_graph(result)
     except Exception:
         result["entity_graph"] = None
+    # Phase 7: behavioural common-operator detection over this visitor's own retained scans. Reads the register/Phase 2 data
+    # built above, persists only a minimal profile to the visitor's own database, makes no network call, never touches score/verdict.
+    try:
+        result["operator_detection"] = operator_detection.detect(result)
+    except Exception:
+        result["operator_detection"] = None
     return result
 
 

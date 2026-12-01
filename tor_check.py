@@ -67,6 +67,8 @@ import datetime
 
 import requests
 
+import config as C
+
 import tracker
 
 # --- Sources --------------------------------------------------------------
@@ -192,6 +194,8 @@ def maybe_update_tor_list(min_interval_minutes=THROTTLE_MINUTES):
     Never raises. Returns True if at least one source was actually
     attempted (successfully or not), False if both are still fresh.
     """
+    if C.offline_mode():                 # SIH26106_OFFLINE=1: no outbound refresh; cached lists are still used
+        return False
     tracker.init_db()
     conn = tracker.get_connection()
     c = conn.cursor()

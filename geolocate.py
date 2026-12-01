@@ -124,8 +124,10 @@ def geolocate(ip):
 
     if not ip: return _unknown(ip)
     
-    # 1. LIVE INTERNET API (ip-api.com)
+    # 1. LIVE INTERNET API (ip-api.com) -- skipped entirely in offline mode (SIH26106_OFFLINE=1)
     try:
+        if C.offline_mode():
+            raise RuntimeError("offline mode")
         url = f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,regionName,city,lat,lon,isp,org,as"
         response = _geo_http.get(
     url,

@@ -143,3 +143,12 @@ RISK_LEVELS = [
 # the app cannot know your mail provider, so every result is "unverified" until you
 # configure this (or set ALGORITHMISTIC_TRUSTED_AUTHSERV, comma-separated).
 TRUSTED_AUTHSERV_IDS = set()
+
+
+# --- Offline mode ---------------------------------------------------------------
+# Set SIH26106_OFFLINE=1 to stop the scan path from making optional outbound lookups (live IP geolocation, Tor exit-list
+# refresh). Scanning then relies on local caches/GeoLite files and degrades to "unknown" where they have nothing. Default: off
+# (normal online behaviour is unchanged). Community intelligence and contributions have their own opt-in flags.
+def offline_mode():
+    import os
+    return os.environ.get("SIH26106_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")

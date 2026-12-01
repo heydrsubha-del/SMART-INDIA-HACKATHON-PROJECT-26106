@@ -298,6 +298,7 @@ def _cached_correlation_view(graph_scope, _cases, cases_to_show, seed, use_seman
 from analyzer import analyze_all_samples, analyze_email
 import campaign_intel                      # Phase 3: tactic_summary() for the Attack DNA panel (pure)
 import entity_graph                        # Phase 4: edge_title() for the entity-graph panel (pure)
+import operator_detection_ui                # Phase 7: common operator panel (display-only)
 from classifier import (
     load_or_train,
     maybe_retrain_from_feedback,
@@ -15126,6 +15127,20 @@ if active_panel == "Forensic Report":
                         except Exception:
                             st.caption("The connected graph could not be drawn here; the table above is the complete record.")
                     st.caption(" ".join(map(str, (_eg.get("limitations") or [])[:2])))
+
+            # Phase 7: Common Operator Detection. Display-only over result["operator_detection"] (computed once by analyzer.py);
+            # no detection, database or network call happens here. Fail-soft: a panel error never breaks the dossier.
+            try:
+                _num_head(8, "Common Operator Detection", "#a78bfa",
+                          "Behavioural similarity across your own scans \u00b7 not attribution, never changes the score")
+                def _opd_table(_df):
+                    _render_polished_table(tone="#a78bfa", df=_df)
+                def _opd_graph(_g):
+                    st.plotly_chart(_render_correlation_figure(_g, height=420), width="stretch", key="opd_graph_" + str(sel_hash)[:16])
+                operator_detection_ui.render(st, sel_res, key="opd_" + str(sel_hash)[:16], table=_opd_table, draw_graph=_opd_graph,
+                                             session_store=st.session_state)
+            except Exception:
+                st.caption("The common operator panel could not be displayed for this message.")
 
             st.caption(f"SHA-256 Cryptographic Evidence Hash: `{sel_hash}`")
 
