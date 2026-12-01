@@ -32,6 +32,7 @@ create table if not exists private.operator_settings (name text primary key chec
 insert into private.operator_settings (name, enabled) values ('contributions_enabled', false), ('approved_read_enabled', false) on conflict do nothing;
 revoke all on private.operator_settings from public, anon, authenticated;
 
+-- Phase 7 profile contract: operator_profiles.SCHEMA_VERSION = 2 on GitHub main.
 create table if not exists public.operator_fingerprints (
   id uuid primary key default gen_random_uuid(),
   fingerprint_hash text not null unique check (fingerprint_hash ~ '^[0-9a-f]{64}$'),
@@ -140,7 +141,7 @@ begin
   select generation into v_gen from private.operator_consents where contributor_ref = v_ref and granted and version = private.operator_consent_version() for share;   -- blocks a concurrent withdrawal until this submission commits
   if v_gen is null then raise exception 'consent_required' using errcode = 'P0001'; end if;
   if jsonb_typeof(p_payload) <> 'object' or not (p_payload ?& array['schema_version','observed_week','families']) or (select count(*) from jsonb_object_keys(p_payload)) <> 3
-     or p_payload ->> 'schema_version' <> '1' or coalesce(p_payload ->> 'observed_week','') !~ '^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$'
+     or p_payload ->> 'schema_version' <> '2' or coalesce(p_payload ->> 'observed_week','') !~ '^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$'
      or jsonb_typeof(p_payload -> 'families') <> 'object' then raise exception 'invalid_payload' using errcode = 'P0001'; end if;
   v_fams := p_payload -> 'families';
   for v_f, v_e in select key, value from jsonb_each(v_fams) order by key collate "C" loop
@@ -179,8 +180,8 @@ create or replace function public.review_operator_fingerprint(p_id uuid, p_decis
 language plpgsql security definer set search_path = '' as $$
 declare v_rows int;
 begin
-  if not private.is_admin() then raise exception 'blocked' using errcode = 'P0001'; end if;
-  if p_decision not in ('approved','rejected') then raise exception 'invalid_payload' using errcode = 'P0001'; end if;
+  if auth.uid() is null or not private.is_admin() then raise exception 'blocked' using errcode = 'P0001'; end if;
+  if p_decision is null or p_decision not in ('approved','rejected') then raise exception 'invalid_payload' using errcode = 'P0001'; end if;
   if exists (select 1 from private.operator_contributions where fingerprint_id = p_id and contributor_ref = private.operator_ref()) then raise exception 'self_review' using errcode = 'P0001'; end if;   -- reviewers cannot approve their own contributions
   update public.operator_fingerprints set status = p_decision, reviewed_at = now() where id = p_id and status = 'pending';
   get diagnostics v_rows = row_count;
@@ -197,6 +198,7 @@ returns table (record_id uuid, families jsonb, observed_week text) language sql 
 $$;
 
 -- ---- Withdrawal: NOT gated by contributions_enabled or any client flag; authenticated, owner-scoped, idempotent, safe to retry ----
+-- `deleted` is the number of private.operator_contributions rows removed, not the number of fingerprints garbage-collected.
 -- p_generation: consent period (and older) to withdraw. NULL = unknown: withdraws only periods OLDER than an active consent
 -- (or everything if consent is not active). A request can never reach a period newer than the one it names, so a stale retry cannot
 -- touch contributions made under renewed consent. Consent is revoked only when the withdrawal covers the ACTIVE period.
@@ -210,11 +212,11 @@ begin
   select generation, granted into v_cur, v_granted from private.operator_consents where contributor_ref = v_ref for update;
   v_cur := coalesce(v_cur, 0); v_granted := coalesce(v_granted, false);
   v_max := case when p_generation is null then (case when v_granted then v_cur - 1 else v_cur end) else least(p_generation, v_cur) end;
+  -- Count deleted contribution links before orphan cleanup. This is the client-visible `deleted` contract.
   with gone as (delete from private.operator_contributions where contributor_ref = v_ref and coalesce(consent_generation, 0) <= v_max returning fingerprint_id)
-    select coalesce(array_agg(fingerprint_id), '{}') into v_ids from gone;
+    select coalesce(array_agg(fingerprint_id), '{}'), count(*)::int into v_ids, v_deleted from gone;
   update public.operator_fingerprints f set distinct_contributors = (select count(*) from private.operator_contributions c where c.fingerprint_id = f.id) where f.id = any (v_ids);
   delete from public.operator_fingerprints f where f.id = any (v_ids) and not exists (select 1 from private.operator_contributions c where c.fingerprint_id = f.id);
-  get diagnostics v_deleted = row_count;
   if v_granted and v_max >= v_cur then update private.operator_consents set granted = false, updated_at = now() where contributor_ref = v_ref; end if;
   -- active_consent_preserved: a NULL-generation request deliberately left the ACTIVE period untouched (it is never revoked by an unknown-generation
   -- request); current_generation identifies that period so the client can report it truthfully. consent_revoked: the active period was covered and revoked.
@@ -226,7 +228,8 @@ end $$;
 create or replace function public.set_operator_sharing_enabled(p_name text, p_enabled boolean) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
-  if not private.is_admin() then raise exception 'blocked' using errcode = 'P0001'; end if;
+  if auth.uid() is null or not private.is_admin() then raise exception 'blocked' using errcode = 'P0001'; end if;
+  if p_name is null or p_enabled is null then raise exception 'invalid_payload' using errcode = 'P0001'; end if;
   update private.operator_settings set enabled = coalesce(p_enabled, false), updated_at = now() where name = p_name;
   return jsonb_build_object('updated', found);
 end $$;
