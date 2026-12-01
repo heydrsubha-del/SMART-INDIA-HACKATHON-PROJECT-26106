@@ -8,9 +8,9 @@ Supabase ref qozfyuiloitutpfthuwn (https://qozfyuiloitutpfthuwn.supabase.co) is 
 Live database checks on 2026-10-14 confirmed the production marker returns false, rls_auto_enable() remains attached to the enabled ensure_rls event trigger, API roles cannot execute that SECURITY DEFINER callback, all six public tables have RLS enabled, and anonymous/non-admin RPC smoke tests were denied without adding a contribution-log row. A temporary table smoke test confirmed automatic RLS enablement and removed the temporary table afterward.
 
 Never execute test-only seed, race, or rollback scripts against production. In particular, do not run:
-- supabase/scripts/race_seed.sql
-- supabase/scripts/race_cleanup.sql
-- supabase/scripts/verify_caps_rollback.sql
+- supabase/scripts/global_submission_race_seed.sql
+- supabase/scripts/global_submission_race_cleanup.sql
+- supabase/scripts/verify_submission_caps_rollback.sql
 - supabase/rollback/*.sql, unless performing an explicitly approved recovery with a verified backup and reviewed recovery plan.
 2. Versioned migrations
 The repository contains these thirteen versioned migrations, in order (filenames verified in source on 2026-11-28; 1-11 match the owner-supplied live history of 2026-10-29, 12-13 are not verified in Supabase):
@@ -75,7 +75,7 @@ CI results are in section 8. CodeQL is static analysis, not a behavioural test, 
 - supabase/proposals/20261012_harden_submit_indicators_ROLLBACK.sql is not a general rollback for the current schema.
 - supabase/tests/*.sql are for an isolated test database with the necessary roles and fixtures.
 - Inspect supabase/scripts/preflight_snapshot.sql and supabase/scripts/validation_checks.sql before use and confirm the target project.
-- race_seed.sql, race_cleanup.sql, and verify_caps_rollback.sql are test-only. Never run them against production.
+- global_submission_race_seed.sql, global_submission_race_cleanup.sql, and verify_submission_caps_rollback.sql are test-only. Never run them against production.
 - supabase/rollback/*.sql requires a verified backup, confirmed target project and reviewed recovery plan.
 7. Safe operating rule
 When in doubt, stop before executing SQL. Confirm the project ref, take a verified backup before destructive/recovery operations, prefer a non-production test project, and never apply a proposal or rollback merely because its filename sounds relevant.
@@ -84,8 +84,8 @@ GitHub CI (supplied by the owner from the Actions page; not rerun by the author)
 
 CI is not the full suite: .github/workflows/security.yml at the reported CI commit excludes test_package_integrity.py, test_label_regression.py and test_validation_parity.py when the private SQL-export corpus is unavailable; the workflow explicitly states these are not counted as passed. The 675 result is therefore not complete coverage. test_model_audit's independent-set check also needs fixtures/independent_eval.csv. Run the whole suite locally with AUDIT_DIR=<folder with the five CSV exports> python -m unittest discover -s . -p "test_*.py".
 Requirement	Where it is tested	Run against
-Anonymous cannot submit / review; ordinary user cannot read queue or decide; admin without MFA refused; admin with MFA can review; admin cannot self-review; self-metadata admin ignored	e2e_phase4.py run	isolated TEST project, over HTTP
-Platform-owner self-review needs a reason, is labelled self_reviewed, confidence 0.25, 0 independent contributors	e2e_phase4.py run with the optional SIH26106_E2E_OWNER_* variables; supabase/tests/004_self_review.sql (31 checks, includes audit log)	TEST project
+Anonymous cannot submit / review; ordinary user cannot read queue or decide; admin without MFA refused; admin with MFA can review; admin cannot self-review; self-metadata admin ignored	supabase_test_project_e2e.py run	isolated TEST project, over HTTP
+Platform-owner self-review needs a reason, is labelled self_reviewed, confidence 0.25, 0 independent contributors	supabase_test_project_e2e.py run with the optional SIH26106_E2E_OWNER_* variables; supabase/tests/004_self_review.sql (31 checks, includes audit log)	TEST project
 Withdrawn indicator not re-verified; new-account 500 cap; scan 500 cap, retention and closed purge function	supabase/tests/005_followup_and_scan_expiry.sql (17 checks)	TEST project SQL editor
 Limits, duplicates, pending caps	supabase/tests/003_contributions.sql, 005	TEST project
 
@@ -96,8 +96,8 @@ Manual procedure (TEST project only; production is qozfyuiloitutpfthuwn and must
 1. Create a new Supabase project; apply all migrations in supabase/migrations/ in order; in the TEST project only, override the marker: create or replace function public.is_test_project() returns boolean language sql stable set search_path = pg_catalog as $$ select true $$; (the repository migration returns false for production).
 2. Enable anonymous sign-ins, TOTP MFA, and disable email confirmation. Create the reviewer user, set app_metadata.role = 'admin' in the dashboard (never user_metadata); for the optional owner test create a second such user and insert into private.platform_owners (user_id) values ('<id>');.
 3. In a shell (never in git): SIH26106_SUPABASE_URL, SIH26106_SUPABASE_ANON_KEY (publishable key only), SIH26106_E2E_PROJECT_REF, SIH26106_E2E_CONFIRM=TEST-PROJECT-ONLY:<ref>, SIH26106_E2E_PROD_REFS=qozfyuiloitutpfthuwn, reviewer email/password.
-Manual scripts test_authenticated_submission.py and test_global_lock_race.py share manual_target_guard.py (code written; not executed or tested). They contain no default project: the target comes only from ALGORITHMISTIC_TEST_SUPABASE_URL, ALGORITHMISTIC_TEST_PROJECT_REF (must equal the URL host label exactly) and ALGORITHMISTIC_TEST_CONFIRM=TEST-PROJECT-ONLY:<ref>; the key is ALGORITHMISTIC_TEST_ANON_KEY or a hidden prompt. qozfyuiloitutpfthuwn is a built-in denylist entry (extend with ALGORITHMISTIC_PROD_REFS), a service-role/secret key is refused, and public.is_test_project() must return true before sign-in or any write. Any missing, mismatched or uncertain value aborts. Known limitation: is_test_project() is the only runtime proof of identity, so a test project whose marker was never overridden will be refused. race_seed.sql and race_cleanup.sql remain separate manual SQL steps with their own guard.
-4. python e2e_phase4.py check, then python e2e_phase4.py enroll-mfa (export the printed TOTP secret), then python e2e_phase4.py run. Exit code 0 means nothing failed or was skipped.
+Manual scripts test_authenticated_submission.py and test_global_lock_race.py share manual_target_guard.py (code written; not executed or tested). They contain no default project: the target comes only from ALGORITHMISTIC_TEST_SUPABASE_URL, ALGORITHMISTIC_TEST_PROJECT_REF (must equal the URL host label exactly) and ALGORITHMISTIC_TEST_CONFIRM=TEST-PROJECT-ONLY:<ref>; the key is ALGORITHMISTIC_TEST_ANON_KEY or a hidden prompt. qozfyuiloitutpfthuwn is a built-in denylist entry (extend with ALGORITHMISTIC_PROD_REFS), a service-role/secret key is refused, and public.is_test_project() must return true before sign-in or any write. Any missing, mismatched or uncertain value aborts. Known limitation: is_test_project() is the only runtime proof of identity, so a test project whose marker was never overridden will be refused. global_submission_race_seed.sql and global_submission_race_cleanup.sql remain separate manual SQL steps with their own guard.
+4. python supabase_test_project_e2e.py check, then python supabase_test_project_e2e.py enroll-mfa (export the printed TOTP secret), then python supabase_test_project_e2e.py run. Exit code 0 means nothing failed or was skipped.
 5. Paste supabase/tests/004_self_review.sql and 005_followup_and_scan_expiry.sql into the TEST project's SQL editor; expect "31 of 31 passed" and "17 of 17 passed". Each rolls back its data.
 
 Phase 1: Universal evidence integration (scanner, investigation, Retro-Hunt, reports, UI)
@@ -203,7 +203,7 @@ Security issues tracked (NOT fixed in Phase 4, by decision; status as found in c
 1. Semantic origin data isolation: OPEN. nomic_embed.py stores origin embeddings with shared=True, which its own documentation says pools data across visitors in multi-user mode. The Entity Graph does not use it.
 2. Microsoft and Yandex OAuth token isolation: OPEN. Tokens are cached in process-wide files in the working directory (.microsoft_oauth_token_cache.json, .yandex_oauth_token_cache.json) with no per-session keying.
 3. OAuth state validation for the Microsoft and Yandex flows: UNVERIFIED. State is generated but no constant-time comparison or per-session binding was found and the check was not traced end to end. The Google flow validates state and has tests.
-4. Privacy disclosures and cloud-processing consent: NOT AUDITED. Privacy.md mentions consent and cloud hosting; whether consent is enforced before cloud processing was not verified.
+4. Privacy disclosures and cloud-processing consent: NOT AUDITED. PRIVACY.md mentions consent and cloud hosting; whether consent is enforced before cloud processing was not verified.
 
 Changed files since the starting archive. Phase 4: entity_graph.py (new), test_entity_graph.py (new, 80 tests), investigation_agent.py (one new evidence section), analyzer.py, report.py, app.py, test_evidence_integration.py (one token: "entity_graph" added to NEW_KEYS, the additive result keys excluded from its with/without-builder equality check; the graph is derived from the register so it legitimately differs when the builder is forced to fail; no assertion removed or loosened), REVIEW.md. Earlier hardening step: campaign_intel.py, test_campaign_intel.py, test_attack_dna.py. Unchanged: every protected file listed above.
 

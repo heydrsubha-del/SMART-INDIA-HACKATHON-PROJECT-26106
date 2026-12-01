@@ -7,7 +7,7 @@ import secrets
 import unittest
 from unittest import mock
 
-import e2e_phase4 as E
+import supabase_test_project_e2e as E
 import indicator_sanitizer as IS
 import shared_intel_client as SIC
 

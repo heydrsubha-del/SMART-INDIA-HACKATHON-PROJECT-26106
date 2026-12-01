@@ -29,7 +29,7 @@ from sklearn.model_selection import GroupShuffleSplit
 from sklearn.pipeline import Pipeline
 
 import config as C
-import gen_data
+import training_data_generator
 import model_audit as A
 
 # Public-hosting mode (SIH26106_MULTIUSER=1): the phishing model is shared by
@@ -107,7 +107,7 @@ def train(save=True):
     Returns (pipeline, metrics_dict).
     """
     if not os.path.exists(C.EMAILS_CSV):
-        gen_data.generate()
+        training_data_generator.generate()
 
     df = pd.read_csv(C.EMAILS_CSV).dropna(subset=["text", "label"])
     if "template_id" not in df.columns:       # tolerate an older CSV
@@ -179,7 +179,7 @@ def train_with_feedback(min_samples=20, save=True):
 
     # Load the original dataset.
     if not os.path.exists(C.EMAILS_CSV):
-        gen_data.generate()
+        training_data_generator.generate()
 
     base_df = pd.read_csv(
         C.EMAILS_CSV
@@ -386,7 +386,7 @@ def train_with_feedback(min_samples=20, save=True):
 
     # Load original training corpus.
     if not os.path.exists(C.EMAILS_CSV):
-        gen_data.generate()
+        training_data_generator.generate()
 
     base_df = pd.read_csv(C.EMAILS_CSV).dropna(
         subset=["text", "label"]

@@ -4,9 +4,9 @@ NEW files (unzip over the repository root; none of them replaces an existing pro
 - operator_profiles.py, operator_detection.py, operator_detection_store.py, operator_shared_intel.py, operator_detection_ui.py
 - operator_test_support.py, test_operator_profiles.py, test_operator_detection.py, test_operator_shared_intel.py, test_phase7_integration_script.py
 - supabase/proposals/20261202_operator_shared_intel.sql, supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql  (revised draft, not applied)
-- phase7_integration/ : apply_phase7_integration.py, app_panel.txt.inc, analyzer_block.txt.inc, README_phase7_section.md, REVIEW_phase7_section.md, MANIFEST.md
+- tools/phase7_integration/ : apply_phase7_integration.py, app_panel.txt.inc, analyzer_block.txt.inc, README_phase7_section.md, REVIEW_phase7_section.md, MANIFEST.md
 
-EXISTING files are NOT shipped. They are edited in place by `python phase7_integration/apply_phase7_integration.py` (all-or-nothing, idempotent, preserves line endings, aborts without writing if a prerequisite module or anchor is missing):
+EXISTING files are NOT shipped. They are edited in place by `python tools/phase7_integration/apply_phase7_integration.py` (all-or-nothing, idempotent, preserves line endings, aborts without writing if a prerequisite module or anchor is missing):
 - config.py (offline_mode), geolocate.py + tor_check.py (offline guard), analyzer.py (import + one fail-soft block), app.py (import + one display-only panel),
   test_evidence_integration.py (NEW_KEYS gains "operator_detection"; skipped if absent), README.md and REVIEW.md (sections appended, never replaced).
 
@@ -18,7 +18,7 @@ Nothing here was tested, executed against a database, deployed, committed or pus
 - operator_shared_intel.py: _withdraw_info() now validates the full reply (types, ranges, consistency with the requested generation) and rejects {} / contradictory / mismatched replies; _send_marker() treats an invalid reply as a failure ("invalid_response") so the marker is retained; unreadable durable state fails closed (_unreadable_result); _gen_ok uses store.valid_generation.
 - operator_detection_store.py: tri-state getters (None / value / UNREADABLE) for the withdrawal marker and local-cleanup record; withdrawal_pending() is True when unreadable; valid_generation() is the single generation rule (positive non-bool int <= 2**31 - 1) used by set_consent (invalid generation -> False, nothing recorded), set_consent_generation, marker/cleanup helpers and remove_local_consent_upto.
 - operator_detection_ui.py: messages for invalid_response and storage_unreadable (retry stays offered).
-- phase7_integration/apply_phase7_integration.py: NEW_KEYS handling is AST-based.
+- tools/phase7_integration/apply_phase7_integration.py: NEW_KEYS handling is AST-based.
 - test_operator_shared_intel.py, test_phase7_integration_script.py: stale assertions fixed (retry result, unverifiable reply), fixture now lists test_phase7_integration_script.py, new regression classes added. No existing test was removed.
 - REVIEW_phase7_section.md updated to match. Nothing was run, executed, committed, pushed or deployed.
 

@@ -17,7 +17,7 @@ import pandas as pd
 
 import classifier as K
 import config as C
-import gen_data as G
+import training_data_generator as G
 import model_audit as A
 
 GEN_PREFIXES = ("phish_loud_", "bec_", "phish_soft_", "legit_plain_", "legit_hard_", "legit_brand_", "legit_url_")

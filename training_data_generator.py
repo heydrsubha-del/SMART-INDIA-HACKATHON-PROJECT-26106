@@ -4,7 +4,7 @@ Public phishing corpora are large and awkward to ship, so we synthesise a
 balanced set from templates with randomised slots. It is seeded, so the
 dataset - and therefore the trained model - is identical on every machine.
 
-Standalone:  python gen_data.py
+Standalone:  python training_data_generator.py
 """
 import csv
 import os

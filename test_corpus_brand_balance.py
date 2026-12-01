@@ -3,7 +3,7 @@ import csv, os, tempfile, unittest
 
 import classifier as K
 import config as C
-import gen_data as G
+import training_data_generator as G
 
 NOTICE = ("Security alert. A new app was granted access to your Google Account. If you did not grant "
           "access, check activity and secure your account. You received this email to let you know "

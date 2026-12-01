@@ -51,7 +51,7 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 
 try:
-    from google_Oauth import (
+    from google_oauth import (
         oauth_available,
         clear_saved_token,
         get_cached_access_token,
@@ -74,7 +74,7 @@ try:
     try:
         import yandex_oauth
     except ModuleNotFoundError:
-        import yandex_Oauth as yandex_oauth
+        import yandex_oauth
     YANDEX_OAUTH_READY = True
 except Exception as _yandex_import_exc:
     # TEMPORARY: widened from `except ImportError` to `except Exception` and
@@ -113,7 +113,7 @@ def _fresh_token(session_key, cached_getter, keep_session_fallback=False):
     return None
 
 
-# google_Oauth.py caches the OAuth *token* across restarts, but not the
+# google_oauth.py caches the OAuth *token* across restarts, but not the
 # account email that goes with it -- so a restored session knew it was
 # "signed in" without knowing which address that meant, and the Email
 # address field came up blank even though sign-in had already happened.
@@ -1014,7 +1014,7 @@ st.session_state.setdefault("single_ai_reports", {})
 #
 # Google sends the browser back to this app's own URL with
 # ?code=...&state=... (or ?error=...) after sign-in, which Streamlit treats
-# as a brand-new session (see google_Oauth.py's module docstring). This
+# as a brand-new session (see google_oauth.py's module docstring). This
 # used to be handled from inside the Gmail sign-in section, *after* that
 # text_input had already been instantiated for the run -- writing to
 # st.session_state["imap_user"] at that point raises a
@@ -9509,7 +9509,7 @@ def get_model(model_version=0):
 _ANALYSIS_MODULES = ("analyzer.py", "header_analysis.py", "email_parser.py", "config.py", "risk.py",
                      "ioc_extract.py", "geolocate.py", "origin_intel.py", "domain_intel.py",
                      "network_trust.py", "tor_check.py", "classifier.py", "tracker.py",
-                     "gen_data.py", "retro_hunt.py", "ollama_threat.py", "data/model.joblib")
+                     "training_data_generator.py", "retro_hunt.py", "ollama_threat.py", "data/model.joblib")
 
 def _analysis_code_version():
     _stamp = []
@@ -11572,7 +11572,7 @@ if active_panel == "Dashboard":
                     with st.container(border=True, key="auth_google_box"):
                         st.markdown('<div class="auth-option-label auth-option-label-cyan">GMAIL</div>', unsafe_allow_html=True)
                         if not GOOGLE_OAUTH_READY:
-                            st.caption("Not available: google_Oauth.py failed to import.")
+                            st.caption("Not available: google_oauth.py failed to import.")
                         elif not oauth_available():
                             st.caption(f"Needs setup: {client_secret_issue()}")
                         else:

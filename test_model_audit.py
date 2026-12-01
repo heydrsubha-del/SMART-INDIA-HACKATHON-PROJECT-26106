@@ -5,7 +5,7 @@ import pandas as pd
 
 import classifier as K
 import config as C
-import gen_data as G
+import training_data_generator as G
 import model_audit as A
 
 
@@ -86,7 +86,7 @@ class Retraining(unittest.TestCase):
         self.assertIn("netflix", info["one_sided_brands"])
 
     def test_independent_set_quality_floor(self):
-        m = A.evaluate(self.pipe, self.ind)          # 48 hand-written examples, none from gen_data templates
+        m = A.evaluate(self.pipe, self.ind)          # 48 hand-written examples, none from training_data_generator templates
         self.assertGreaterEqual(m["precision"], 0.80)
         self.assertLessEqual(m["fp"], 5)
         self.assertGreaterEqual(m["recall"], 0.75)

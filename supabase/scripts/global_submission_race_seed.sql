@@ -1,5 +1,5 @@
 -- TEST-ONLY: a dedicated TEST project - NEVER production (ref qozfyuiloitutpfthuwn is PRODUCTION) ONLY.
--- This script COMMITS synthetic contribution_log rows. Clean them up with race_cleanup.sql.
+-- This script COMMITS synthetic contribution_log rows. Clean them up with global_submission_race_cleanup.sql.
 -- Requires three fresh, ordinary authenticated users: A and B for the race; C owns seed rows and must NEVER sign in or submit.
 -- Replace each UUID placeholder once. Never use real-user accounts.
 -- Seed timestamp has a fractional-second marker (.000777) so cleanup can identify this seed without a second UUID paste.
@@ -115,7 +115,7 @@ BEGIN
 END
 $test$;
 
--- No UUID placeholder needed here. Copy seed_time exactly into race_cleanup.sql.
+-- No UUID placeholder needed here. Copy seed_time exactly into global_submission_race_cleanup.sql.
 -- Expected owners=1 and global_hour_total=1999. If this query output fails, rerun this SELECT alone.
 SELECT min(at) AS seed_time,
        count(*) AS seed_rows,

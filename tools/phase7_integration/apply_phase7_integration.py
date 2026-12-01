@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apply the Phase 7 edits to an EXISTING checkout without overwriting newer project files.
 
-usage:  python phase7_integration/apply_phase7_integration.py [REPO_ROOT]   (default: parent of this folder)
+usage:  python tools/phase7_integration/apply_phase7_integration.py [REPO_ROOT]   (default: parent of this folder)
 
 All-or-nothing: every target file is read, every edit is computed in memory, and NOTHING is written unless all prerequisites exist and
 every anchor is found (or the edit is already applied). Idempotent: running it twice changes nothing the second time. Line endings
@@ -17,7 +17,7 @@ import sys
 import tokenize
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(HERE)
+ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(HERE))
 PREREQ = ["attack_dna.py", "campaign_intel.py", "entity_graph.py", "investigation_agent.py", "tracker.py", "config.py", "geolocate.py",
           "tor_check.py", "analyzer.py", "app.py", "contribution_client.py", "shared_intel_client.py"]
 NEW_FILES = ["operator_profiles.py", "operator_detection.py", "operator_detection_store.py", "operator_shared_intel.py", "operator_detection_ui.py",

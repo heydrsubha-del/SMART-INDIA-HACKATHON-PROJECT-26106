@@ -1,6 +1,6 @@
 """Yandex Mail OAuth2 for IMAP sign-in.
 
-Same call interface as google_Oauth.py / microsoft_oauth.py / the retired
+Same call interface as google_oauth.py / microsoft_oauth.py / the retired
 yahoo_oauth.py, so app.py can wire up a "Sign in with Yandex" button
 identically:
 
@@ -46,7 +46,7 @@ _TOKEN_CACHE_PATH = ".yandex_oauth_token_cache.json"
 # file (e.g. Streamlit Community Cloud), put
 # {"client_id": "...", "client_secret": "..."} as JSON text in this
 # environment variable / Streamlit secret instead. Mirrors
-# google_Oauth.py's SIH26106_GOOGLE_CLIENT_CONFIG. Checked first; the local
+# google_oauth.py's SIH26106_GOOGLE_CLIENT_CONFIG. Checked first; the local
 # file below is still supported as a fallback for local dev.
 _CLIENT_CONFIG_ENV = "SIH26106_YANDEX_CLIENT_CONFIG"
 

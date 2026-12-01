@@ -223,13 +223,13 @@ slower LLM stages.
 | `ollama_threat.py` | Per-email and batch AI threat narratives (local Qwen model via Ollama) |
 | `antivirus_scan.py` | Real-time ClamAV (`clamd`) in-memory attachment scanning, VirusTotal fallback |
 | `live_scanner.py` | Read-only IMAP browsing/fetching (Gmail, Yahoo, Outlook/365, Yandex, custom) |
-| `google_Oauth.py` | Google OAuth2 (PKCE) sign-in for Gmail IMAP (XOAUTH2) |
+| `google_oauth.py` | Google OAuth2 (PKCE) sign-in for Gmail IMAP (XOAUTH2) |
 | `microsoft_oauth.py` | Microsoft / Outlook / Microsoft 365 OAuth2 sign-in for IMAP |
-| `yandex_oauth.py` | Yandex OAuth2 sign-in for IMAP (`yandex_Oauth.py` is also accepted) |
+| `yandex_oauth.py` | Yandex OAuth2 sign-in for IMAP |
 | `threat_feed.py` | URLhaus real-time API + CSV sync into local threat intel |
 | `fetch_vpn_ranges.py` | Optional script to build an offline VPN/datacenter CIDR list (X4BNet), also used for live fetches in the UI |
 | `tracker.py` | Local SQLite "threat memory": indicator reputation, analyst feedback, retraining samples, multi-user isolation, `delete_my_data` |
-| `gen_data.py` | Synthetic, seeded, labelled training-corpus generator |
+| `training_data_generator.py` | Synthetic, seeded, labelled training-corpus generator |
 | `config.py` | Central config: paths, brand lists, scoring weights, verdict thresholds |
 | `requirements.txt` | Python dependencies |
 | `client_secret.example.json` | Template for your own Google OAuth client file (copy to `client_secret.json`) |
@@ -492,7 +492,7 @@ and delete the token file.
 <summary><b>🟪 Microsoft & Yandex OAuth: one-click Outlook / Yandex sign-in</b></summary>
 
 Sign-in for **Outlook / Microsoft 365** and **Yandex** is handled by
-`microsoft_oauth.py` and `yandex_oauth.py` (or `yandex_Oauth.py`). Register
+`microsoft_oauth.py` and `yandex_oauth.py`. Register
 your own OAuth application with each provider and configure the client
 details in those modules.
 
@@ -599,7 +599,7 @@ first time it's needed, so a normal first launch needs nothing run by hand.
 To generate (or inspect) the labelled training corpus directly:
 
 ```bash
-python gen_data.py
+python training_data_generator.py
 ```
 
 This writes a seeded, balanced, synthetic dataset to `data/emails.csv`. It

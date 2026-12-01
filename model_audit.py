@@ -39,8 +39,8 @@ def brand_tokens():
     """Brand words used for the balance audit: first word of each generator brand + config brands."""
     names = set()
     try:
-        import gen_data
-        names |= {b.split()[0].lower() for b in gen_data.PHISH_BRANDS}
+        import training_data_generator
+        names |= {b.split()[0].lower() for b in training_data_generator.PHISH_BRANDS}
     except Exception:
         pass
     names |= {str(b).lower() for b in getattr(C, "KNOWN_BRANDS", [])}
@@ -90,7 +90,7 @@ def evaluate(pipe, df):
 
 
 def load_independent_eval(path=None):
-    """Independently authored examples (not produced by gen_data templates). None if absent."""
+    """Independently authored examples (not produced by training_data_generator templates). None if absent."""
     path = path or INDEPENDENT_EVAL_CSV
     if not os.path.exists(path):
         return None

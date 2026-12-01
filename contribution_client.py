@@ -28,7 +28,7 @@ from indicator_sanitizer import sanitize_indicator
 FLAG_ENV = "SIH26106_CONTRIBUTIONS"
 MAX_ITEMS, MIN_INTERVAL, TIMEOUT = 20, 30.0, 8
 VERDICTS = ("suspicious", "malicious")
-# Session-state keys. ID_* must match google_Oauth.ID_TOKEN_KEY / ID_NONCE_KEY / ID_ACCESS_KEY.
+# Session-state keys. ID_* must match google_oauth.ID_TOKEN_KEY / ID_NONCE_KEY / ID_ACCESS_KEY.
 ID_TOKEN_KEY, ID_NONCE_KEY, ID_ACCESS_KEY = "_google_id_token", "_google_id_nonce", "_google_id_access_token"
 _ID_KEYS = (ID_TOKEN_KEY, ID_NONCE_KEY, ID_ACCESS_KEY)
 SESSION_KEY, LAST_KEY = "_contrib_session", "_contrib_last_submit"

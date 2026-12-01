@@ -11,7 +11,7 @@ Results are PASS / FAIL / SKIP. A negative-authorization check ("X cannot do Y")
 the feature works for an allowed caller; otherwise it is reported as SKIP (inconclusive). Exit code 0 only when nothing
 failed and nothing was skipped.
 
-  python e2e_phase4.py check | enroll-mfa | run
+  python supabase_test_project_e2e.py check | enroll-mfa | run
 """
 import base64
 import hashlib

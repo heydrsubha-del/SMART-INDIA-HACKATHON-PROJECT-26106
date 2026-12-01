@@ -2,7 +2,7 @@
 """One-shot two-user concurrency smoke test. TEST PROJECT ONLY: the target comes solely from the environment
 (see manual_target_guard.py); there is no default project, and a production ref on the denylist is refused.
 
-Requires race_seed.sql to have completed within the last 10 minutes and shown
+Requires global_submission_race_seed.sql to have completed within the last 10 minutes and shown
  global_hour_total=1999. The script sends exactly one RPC per user, never retries,
 and does not print credentials, tokens, headers, or response bodies.
 """
@@ -43,7 +43,7 @@ def parse_uuid(prompt):
 
 
 def parse_seed_time():
-    raw = input("Paste seed_time exactly as printed by race_seed.sql: ").strip()
+    raw = input("Paste seed_time exactly as printed by global_submission_race_seed.sql: ").strip()
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -59,9 +59,9 @@ def parse_seed_time():
 
 
 def confirm_global_hour_total():
-    raw = input("Enter global_hour_total exactly as printed by race_seed.sql (must be 1999): ").strip()
+    raw = input("Enter global_hour_total exactly as printed by global_submission_race_seed.sql (must be 1999): ").strip()
     if raw != "1999":
-        abort("global_hour_total must be exactly 1999 as reported by race_seed.sql; do not run the race")
+        abort("global_hour_total must be exactly 1999 as reported by global_submission_race_seed.sql; do not run the race")
 
 
 def sign_in(base, key, label, expected_uid):
@@ -157,8 +157,8 @@ def main():
     except guard.Abort as exc:
         abort(str(exc))
 
-    uid_a = parse_uuid("Paste User A UUID (must match race_seed.sql and race_cleanup.sql): ")
-    uid_b = parse_uuid("Paste User B UUID (must match race_seed.sql and race_cleanup.sql): ")
+    uid_a = parse_uuid("Paste User A UUID (must match global_submission_race_seed.sql and global_submission_race_cleanup.sql): ")
+    uid_b = parse_uuid("Paste User B UUID (must match global_submission_race_seed.sql and global_submission_race_cleanup.sql): ")
     if uid_a == uid_b:
         abort("A and B must be different users")
     parse_seed_time()  # Validate freshness and marker before asking for credentials.
@@ -195,13 +195,13 @@ def main():
     outcomes = sorted(result for result, _ in results.values())
     if outcomes == ["accepted", "rate_limited"]:
         print("PASS: one accepted and one rate_limited. This is consistent with the lock working, but is not definitive proof of overlap.")
-        print("Run race_cleanup.sql now using the same UUIDs and seed_time.")
+        print("Run global_submission_race_cleanup.sql now using the same UUIDs and seed_time.")
     elif outcomes == ["accepted", "accepted"]:
         print("FAIL: both requests were accepted. If the seed was fresh and showed 1999, investigate before doing anything else.")
-        print("Do not rerun. Review the test project's database and then carefully run race_cleanup.sql.")
+        print("Do not rerun. Review the test project's database and then carefully run global_submission_race_cleanup.sql.")
         raise SystemExit(5)
     else:
-        print("INCONCLUSIVE: do not rerun. Inspect the test project's rows, then review race_cleanup.sql for cleanup.")
+        print("INCONCLUSIVE: do not rerun. Inspect the test project's rows, then review global_submission_race_cleanup.sql for cleanup.")
         raise SystemExit(3)
 
 

@@ -5,7 +5,7 @@ import pandas as pd
 
 import classifier as K
 import config as C
-import gen_data as G
+import training_data_generator as G
 import rebuild_model as R
 
 

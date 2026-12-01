@@ -1,4 +1,4 @@
-"""Tests for phase7_integration/apply_phase7_integration.py on SYNTHETIC trees (never the real project files)."""
+"""Tests for tools/phase7_integration/apply_phase7_integration.py on SYNTHETIC trees (never the real project files)."""
 import ast
 import os
 import shutil
@@ -9,7 +9,7 @@ import unittest
 
 import operator_test_support as S
 
-SCRIPT_DIR = "phase7_integration"
+SCRIPT_DIR = os.path.join("tools", "phase7_integration")
 PREREQ = ["attack_dna.py", "campaign_intel.py", "entity_graph.py", "investigation_agent.py", "tracker.py", "contribution_client.py", "shared_intel_client.py"]
 NEW_FILES = ["operator_profiles.py", "operator_detection.py", "operator_detection_store.py", "operator_shared_intel.py", "operator_detection_ui.py",
              "operator_test_support.py", "test_operator_profiles.py", "test_operator_detection.py", "test_operator_shared_intel.py",
