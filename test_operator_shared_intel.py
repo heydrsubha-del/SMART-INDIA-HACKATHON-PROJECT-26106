@@ -96,7 +96,7 @@ class OffByDefault(S.IsolatedDB):
         for v in ("", "0", "false", "no", "off", "junk"):
             with mock.patch.dict(os.environ, {FLAG: v}):
                 self.assertFalse(SH.enabled(), v)
-        sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
         self.assertIn("REVISED DRAFT", sql.splitlines()[0])
 
     def test_migration_history_filename_and_rollback_are_current(self):
@@ -320,7 +320,7 @@ class ProposalSql(unittest.TestCase):
     """Static review of the UNAPPLIED proposal (no PostgreSQL available here, so these are text checks, not execution)."""
 
     def setUp(self):
-        self.sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        self.sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
 
     def test_quarantine_table_is_closed_to_api_roles(self):
         self.assertIn("alter table public.operator_fingerprints enable row level security", self.sql)
@@ -398,7 +398,7 @@ class WithdrawalRetry(Base):
 
 class PythonSqlParity(unittest.TestCase):
     def setUp(self):
-        self.sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        self.sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
         self.v = SH.sql_vocabulary()
 
     def test_vocabulary_patterns_are_embedded_verbatim(self):
@@ -462,7 +462,7 @@ class ServerSideSafeguardsStatic(unittest.TestCase):
     """Text-level review of the UNAPPLIED proposal (no PostgreSQL here)."""
 
     def setUp(self):
-        self.sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        self.sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
 
     def test_server_enforces_consent_version_and_kill_switch(self):
         sub = self.sql.split("create or replace function public.submit_operator_fingerprint")[1].split("create or replace function public.review_operator_fingerprint")[0]
@@ -605,7 +605,7 @@ class ConsentGenerations(Base):
 
 class GenerationSqlStatic(unittest.TestCase):
     def setUp(self):
-        self.sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        self.sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
         self.w = self.sql.split("create or replace function public.withdraw_operator_contributions")[1].split("create or replace function")[0]
         self.c = self.sql.split("create or replace function public.set_operator_consent")[1].split("-- ---- Submission")[0]
 
@@ -1169,7 +1169,7 @@ class UpgradeSqlStatic(unittest.TestCase):
     """Text-level review of fresh-install and upgrade paths of the UNAPPLIED proposal (no PostgreSQL here)."""
 
     def setUp(self):
-        self.sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        self.sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
         self.rb = _read("supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql")
 
     def test_legacy_contributions_table_is_upgraded_not_assumed(self):
@@ -1322,7 +1322,7 @@ class UnknownGenerationWithdrawal(Base):
         self.assertIn("generation 3", m)
 
     def test_sql_reports_preserved_period_and_null_rule(self):
-        sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
+        sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
         w = sql.split("create or replace function public.withdraw_operator_contributions")[1].split("create or replace function")[0]
         self.assertIn("'active_consent_preserved', (v_granted and v_max < v_cur)", w)
         self.assertIn("'current_generation', v_cur", w)

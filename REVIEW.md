@@ -1,6 +1,6 @@
 Algorithmistic — Current Security & Database Review
-Source-code review date: 2026-11-28 (static reading of an uploaded repository archive only; no GitHub, CI, Supabase or production access, and nothing was executed). Reviewed GitHub state per owner: main at 28c6ec652becb20f48019a7e494ed7ae34eb1b43, CI run 46093527067 reported 216 failed / 1,292 passed / 1 skipped; this review did not re-verify those figures. Last owner-supplied production check: 2026-10-29. Live production check outputs for 2026-10-14 and 2026-10-29, plus GitHub Actions results, were supplied by the owner. The author statically inspected migration 11 on GitHub main and .github/workflows/security.yml at CI commit a0ba644ff4a16d61c8963456c9acb350b97c0ea1, but did not independently access the live Supabase database, execute SQL/PostgreSQL tests, rerun the test suite or CI, or conduct a penetration test.
-Evidence labels: live-verified = read-only checks the owner ran against production and supplied; CI = GitHub Actions results supplied by the owner; static review = reading of repository files; owner-reported = stated by the owner, not independently confirmed; unverified = not established by any check. This is a security review, not a claim that the application is perfectly secure or fully production-verified.
+Source-code review date: 2026-12-02. The historical review below was extended with direct production checks and one additive production migration, 20261201210812_enable_private_operator_rls. Production migration history records 15 versions through that migration. The Phase 7 flags remain disabled. No GitHub commit or push was performed.
+Evidence labels: live-verified = checked directly against production; CI = GitHub Actions results supplied by the owner; static review = reading of repository files; owner-reported = stated by the owner, not independently confirmed; unverified = not established by any check. This is a security review, not a claim that the application is perfectly secure or fully production-verified.
 Status: Live production hardening and follow-up changes are recorded here. Historical proposal and discussion remain at docs/archive/REVIEW_supabase_hardening_2026-10.md.
 1. Production safety and evidence
 Supabase ref qozfyuiloitutpfthuwn (https://qozfyuiloitutpfthuwn.supabase.co) is production. Treat it as production regardless of the dashboard label.
@@ -13,7 +13,7 @@ Never execute test-only seed, race, or rollback scripts against production. In p
 - supabase/scripts/verify_submission_caps_rollback.sql
 - supabase/rollback/*.sql, unless performing an explicitly approved recovery with a verified backup and reviewed recovery plan.
 2. Versioned migrations
-The repository contains these thirteen versioned migrations, in order (filenames verified in source on 2026-11-28; 1-11 match the owner-supplied live history of 2026-10-29, 12-13 are not verified in Supabase):
+The repository contains these fifteen versioned migrations, in order. Production migration history was checked directly on 2026-12-02 and contains the same 15 versions:
 1. 20261012000001_helpers.sql
 2. 20261012000002_shared_indicators.sql
 3. 20261012000003_scans.sql
@@ -25,7 +25,12 @@ The repository contains these thirteen versioned migrations, in order (filenames
 9. 20261027000001_limit_submissions_and_scan_storage.sql (recorded in live migration history; the live function body was not separately verified)
 10. 20261027164451_restrict_review_queue_rpc_access.sql (recorded in live migration history; Supabase compares versions, not file contents)
 11. 20261028000001_scan_expiry_cleanup.sql (scan retention and cleanup: hides expired scans from their owner via the scans_owner_select policy, adds the scans_cap() BEFORE INSERT trigger that removes the inserting user's own expired rows, adds scans_expires_at_idx, replaces purge_expired_scans() with a batched, audited version, and schedules a daily pg_cron job). Recorded as applied; it was not re-applied. Rollback: supabase/rollback/scan_expiry_down.sql, only with a verified backup and reviewed recovery plan.
-12. 20261028211949_fix_review_kind_grant_validate_scan_constraint.sql and 13. 20261121211425_restrict_rpc_and_internal_table_access.sql are present in supabase/migrations/ (verified in source) but are newer than the live verification below. Owner reports production shows 13 migrations; that is owner-reported and not independently verified here. Requires manual production verification (npx supabase migration list --linked).
+12. 20261028211949_fix_review_kind_grant_validate_scan_constraint.sql
+13. 20261121211425_restrict_rpc_and_internal_table_access.sql
+14. 20261201204522_operator_shared_intel_phase7.sql
+15. 20261201210812_enable_private_operator_rls.sql
+
+Live production verification (2026-12-02): the six private Phase 7 operator tables have RLS enabled with zero API policies; anon and authenticated have no direct SELECT grants. The Phase 7 contribution and approved-read switches both remain false. pgcrypto is installed in extensions, pg_cron is installed, and the active purge-expired-scans job remains scheduled at 17 3 * * *. This structural check does not constitute a behavioural test of the RPCs or the scheduled purge. Security Advisor (2026-12-02) no longer reports RLS disabled. Its RLS-enabled/no-policy info findings cover the private RPC-only tables and the public quarantine table; the six authenticated SECURITY DEFINER RPC findings are expected for the Phase 7 API and each has server-side checks. Leaked Password Protection remains disabled: the organization is on the Free plan, while Supabase documents this feature as Pro and above, so no plan or billing change was made.
 Live verification (2026-10-29, owner-supplied read-only results)
 - (2026-10-29, covers migrations 1-11 only) Migration history contained all 11 versions expected at that date. npx supabase@latest db push --dry-run --linked reported Remote database is up to date.
 - The migration file's opening comment retains draft-era wording (Not executed anywhere yet); treat the live migration history and dry-run result above as the current status. Do not edit an applied migration file merely to rewrite historical comments.

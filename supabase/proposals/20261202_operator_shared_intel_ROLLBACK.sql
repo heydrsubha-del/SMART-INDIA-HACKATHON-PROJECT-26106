@@ -1,5 +1,5 @@
 -- Phase 7 rollback draft for the matching migration. Destructive: it deletes Phase 7 data and must be reviewed before use.
--- It drops ONLY objects created by 20261201193730_operator_shared_intel.sql, including the signatures of EARLIER revisions of that proposal.
+-- It drops ONLY objects created by 20261201204522_operator_shared_intel_phase7.sql, including the signatures of EARLIER revisions of that proposal.
 -- It deletes data; it cannot restore consent, contributions or approved fingerprints, and it exposes nothing: after it runs there is no
 -- table, function or grant left from this proposal, so no previously deleted/withdrawn data can reappear and no consent record survives.
 drop function if exists public.submit_operator_fingerprint(jsonb), public.review_operator_fingerprint(uuid, text),

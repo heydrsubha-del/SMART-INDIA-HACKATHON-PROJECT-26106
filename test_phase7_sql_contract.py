@@ -6,6 +6,7 @@ import operator_shared_intel as SH
 
 ROOT=Path(__file__).parent
 SQL=(ROOT/"supabase/migrations/20261201204522_operator_shared_intel_phase7.sql").read_text(encoding="utf-8-sig")
+PRIVATE_RLS_SQL=(ROOT/"supabase/migrations/20261201210812_enable_private_operator_rls.sql").read_text(encoding="utf-8-sig")
 
 def vals(text):
     return re.findall(r"'((?:[^']|'')*)'", text)
@@ -16,6 +17,12 @@ def array_after(section,marker):
     return vals(m.group(1))
 
 class Phase7SQLContract(unittest.TestCase):
+    def test_private_operator_tables_have_rls_without_api_policies(self):
+        tables=("operator_secrets","operator_settings","operator_contributions","operator_rate_events","operator_consents","operator_review_events")
+        for table in tables:
+            self.assertRegex(PRIVATE_RLS_SQL,rf"(?im)^alter table private\.{table} enable row level security;\s*$")
+        self.assertNotRegex(PRIVATE_RLS_SQL,r"(?i)create\s+policy|force\s+row\s+level\s+security")
+
     def test_client_payload_schema_version_matches(self):
         m=re.search(r"p_payload\s*->>\s*'schema_version'\s*<>\s*'([^']+)'",SQL)
         self.assertIsNotNone(m)
