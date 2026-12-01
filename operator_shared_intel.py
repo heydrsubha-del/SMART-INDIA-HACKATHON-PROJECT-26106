@@ -28,7 +28,7 @@ Confirmation rules (final pass): a transport-level success is NOT a confirmation
 with the generation requested (_withdraw_info); otherwise the call counts as failed ("invalid_response"), every durable record is kept and the
 UI keeps offering retry. Durable state that cannot be read (SQLite open/read error) is UNREADABLE, never "nothing pending": nothing is sent,
 cleared or reported complete. One generation rule everywhere: positive non-bool int <= 2**31 - 1 (store.valid_generation).
-Production Supabase is untouched by this phase: the SQL lives under supabase/proposals/ and has NOT been applied.
+Production Supabase is untouched by this phase: the corrected SQL is in proposals/ and a prepared local migration; it has NOT been applied.
 """
 from __future__ import annotations
 
