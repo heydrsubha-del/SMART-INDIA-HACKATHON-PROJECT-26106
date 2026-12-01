@@ -1,6 +1,6 @@
 -- Phase 7 shared operator intelligence migration. Client submission schema_version is 1.
--- This migration is prepared locally and has not been applied to any database.
--- Recovery SQL: supabase/rollback/20261201193730_operator_shared_intel_down.sql. Not executed.
+-- Applied to production project qozfyuiloitutpfthuwn as migration version 20261201204522.
+-- Recovery SQL: supabase/rollback/20261201204522_operator_shared_intel_phase7_down.sql. Not executed.
 --
 -- Design: quarantine table with RLS and NO policies (no direct API access); SECURITY DEFINER RPCs treat every call as UNTRUSTED and
 -- validate server-side (tags, countries, TTP vocabulary, generic-only rejection, duplicates mirror operator_shared_intel.py);

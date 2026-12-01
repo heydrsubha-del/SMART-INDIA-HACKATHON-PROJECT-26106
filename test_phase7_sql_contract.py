@@ -5,7 +5,7 @@ import operator_profiles as P
 import operator_shared_intel as SH
 
 ROOT=Path(__file__).parent
-SQL=(ROOT/"supabase/migrations/20261201193730_operator_shared_intel.sql").read_text(encoding="utf-8-sig")
+SQL=(ROOT/"supabase/migrations/20261201204522_operator_shared_intel_phase7.sql").read_text(encoding="utf-8-sig")
 
 def vals(text):
     return re.findall(r"'((?:[^']|'')*)'", text)

@@ -99,13 +99,13 @@ class OffByDefault(S.IsolatedDB):
         sql = _read("supabase/proposals/20261202_operator_shared_intel.sql")
         self.assertIn("REVISED DRAFT", sql.splitlines()[0])
 
-    def test_local_migration_is_prepared_but_not_applied(self):
-        path = "supabase/migrations/20261201193730_operator_shared_intel.sql"
+    def test_migration_history_filename_and_rollback_are_current(self):
+        path = "supabase/migrations/20261201204522_operator_shared_intel_phase7.sql"
         self.assertTrue(os.path.isfile(S.repo_path(path)))
         sql = _read(path)
         self.assertIn("schema_version' <> '1'", sql)
-        self.assertIn("prepared locally and has not been applied to any database", sql)
-        self.assertTrue(os.path.isfile(S.repo_path("supabase/rollback/20261201193730_operator_shared_intel_down.sql")))
+        self.assertIn("Applied to production project", sql)
+        self.assertTrue(os.path.isfile(S.repo_path("supabase/rollback/20261201204522_operator_shared_intel_phase7_down.sql")))
 
     def test_ci_workflow_does_not_enable_the_flag(self):
         self.assertNotIn(FLAG, S.require_repo_file(self, ".github/workflows/security.yml"))
