@@ -16,7 +16,6 @@ as supporting context (header_analysis already computed them).
 Entry points: reconstruct(cases) -> dict, thread_md(thr, scan_id), to_digraph(thr, conversation_id).
 """
 import hashlib
-import json
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -30,7 +29,7 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
-ENGINE_VERSION = "8.4"
+ENGINE_VERSION = "8.5"
 # Verified against investigation_agent.scan_id_for(): "SC-" + the FIRST 32 hex chars (128 bits) of the SHA-256 of the original bytes, or ""
 # when no bytes were available. It is a TRUNCATED digest, never described as a full SHA-256. analyzer.py stores "" on failure; nothing else
 # (no random, name-based or timestamp fallback) produces a scan id. Anything not matching this exact shape is treated as "no fingerprint".
@@ -110,31 +109,85 @@ def _hdr_all(parsed, key):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
-def _node(i, r):
+MAX_ID_VALUES = 50                # Message-ID header occurrences consumed per message
+MAX_REGISTER_ENTRIES = 300        # Evidence Register entries consumed per message
+
+
+def _canon(r):
+    """The ONE canonical, normalised view of a result: exactly the values reconstruct() reads, complete (no per-field truncation).
+    Only the engine's own consumption bounds (MAX_ID_VALUES, MAX_REGISTER_ENTRIES, first/last Received hop) are applied here, so
+    the record digest, the cache fingerprint and _node() all consume this same definition."""
     p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
-    mids_raw = [str(x) for x in _hdr_all(p, "message_ids") or _hdr_all(p, "message_id")]
-    mids = [x for x in (normalize_id(m) for m in mids_raw) if x]
-    irt_raw, ref_raw = str(p.get("in_reply_to") or ""), str(p.get("references") or "")
-    dt, dflag = parse_date(p.get("date"))
-    first_rx, last_rx, first_rx_raw, last_rx_raw = _received_dt(p.get("received_chain"))
-    reg = [(str(e.get("id")), str(e.get("source_reference") or "").casefold()) for e in (r.get("evidence_register") or [])
-           if isinstance(e, dict) and isinstance(e.get("id"), str)][:300]
     h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
+    ch = [x for x in (p.get("received_chain") or []) if isinstance(x, str)] if isinstance(p.get("received_chain"), (list, tuple)) else []
+    cm = r.get("campaign_matches")
     return {
-        "idx": i, "scan_id": str(r.get("scan_id") or ""),
-        "ident": str(r.get("scan_id")) if _SCANID_RE.match(str(r.get("scan_id") or "")) else None, "name": str(r.get("name") or "message-%d" % (i + 1)),
+        "scan_id": str(r.get("scan_id") or ""), "name": str(r.get("name") or ""),
+        "message_ids": [str(x) for x in (_hdr_all(p, "message_ids") or _hdr_all(p, "message_id"))][:MAX_ID_VALUES],
+        "in_reply_to": str(p.get("in_reply_to") or ""), "references": str(p.get("references") or ""), "date": str(p.get("date") or ""),
+        "from_addr": str(p.get("from_addr") or ""), "from_display": str(p.get("from_display") or ""), "reply_to": str(p.get("reply_to") or ""),
+        "sender": str(p.get("sender") or ""), "return_path": str(p.get("return_path") or ""), "to": str(p.get("to") or ""), "cc": str(p.get("cc") or ""),
+        "subject": str(p.get("subject") or ""),
+        "rx": ([ch[0], ch[-1]] if ch else []),            # only the first and last Received hops are consumed
+        "auth": [str(h.get(k) or "none").lower() for k in ("spf", "dkim", "dmarc")],
+        "register": [[str(e.get("id")), str(e.get("source_reference") or "")] for e in (r.get("evidence_register") or [])
+                     if isinstance(e, dict) and isinstance(e.get("id"), str)][:MAX_REGISTER_ENTRIES] if isinstance(r.get("evidence_register"), (list, tuple)) else [],
+        "campaign": cm.get("status") if isinstance(cm, dict) else None,
+        "score": r.get("score"), "level": r.get("level"),
+    }
+
+
+_CANON_ORDER = ("scan_id", "name", "message_ids", "in_reply_to", "references", "date", "from_addr", "from_display", "reply_to", "sender",
+                "return_path", "to", "cc", "subject", "rx", "auth", "register", "campaign", "score", "level")
+
+
+def _feed(h, v):
+    """Length-prefixed, type-tagged streaming hash input: unambiguous framing, no large intermediate serialisation."""
+    if v is None:
+        h.update(b"N;")
+    elif isinstance(v, str):
+        b = v.encode("utf-8", "surrogatepass")
+        h.update(b"S%d:" % len(b)); h.update(b)
+    elif isinstance(v, (list, tuple)):
+        h.update(b"L%d:" % len(v))
+        for x in v:
+            _feed(h, x)
+    else:
+        b = repr(v).encode("utf-8", "replace")
+        h.update(b"V%d:" % len(b)); h.update(b)
+
+
+def _canon_digest(c):
+    """SHA-256 over the COMPLETE canonical values. Equal digests => identical reconstruction-relevant content."""
+    h = hashlib.sha256()
+    for k in _CANON_ORDER:
+        _feed(h, c[k])
+    return h.hexdigest()
+
+
+def _node(c, digest):
+    """Build a node from a canonical record (never from the raw result), so digest and reconstruction share one definition."""
+    mids_raw = list(c["message_ids"])
+    mids = [x for x in (normalize_id(m) for m in mids_raw) if x]
+    irt_raw, ref_raw = c["in_reply_to"], c["references"]
+    dt, dflag = parse_date(c["date"])
+    first_rx, last_rx, first_rx_raw, last_rx_raw = _received_dt(c["rx"])
+    reg = [(i, ref.casefold()) for i, ref in c["register"]]
+    return {
+        "scan_id": c["scan_id"], "digest": digest,
+        "ident": c["scan_id"] if _SCANID_RE.match(c["scan_id"]) else None,
+        "name": c["name"] or "message-" + digest[:8],          # fallback derives from content, never from input position
         "msg_id": mids[0] if mids else None, "all_ids": mids, "msg_id_raw": [_ws(m) for m in mids_raw[:5]],
         "in_reply_to": extract_ids(irt_raw), "references": extract_ids(ref_raw),
         "irt_raw": _ws(irt_raw)[:500], "ref_raw": _ws(ref_raw)[:1500], "register": reg,
         "first_rx_raw": first_rx_raw, "last_rx_raw": last_rx_raw,
-        "from_addr": _addr(p.get("from_addr")), "from_display": str(p.get("from_display") or ""),
-        "reply_to": _addr(p.get("reply_to")), "sender": _addr(p.get("sender")), "return_path": _addr(p.get("return_path")),
-        "to": _addrs(p.get("to")), "cc": _addrs(p.get("cc")),
-        "subject": str(p.get("subject") or ""), "date_raw": str(p.get("date") or ""), "dt": dt, "dt_flag": dflag,
+        "from_addr": _addr(c["from_addr"]), "from_display": c["from_display"],
+        "reply_to": _addr(c["reply_to"]), "sender": _addr(c["sender"]), "return_path": _addr(c["return_path"]),
+        "to": _addrs(c["to"]), "cc": _addrs(c["cc"]),
+        "subject": c["subject"], "date_raw": c["date"], "dt": dt, "dt_flag": dflag,
         "first_rx": first_rx, "last_rx": last_rx,
-        "auth": {k: str(h.get(k) or "none").lower() for k in ("spf", "dkim", "dmarc")},
-        "score": r.get("score"), "level": r.get("level"),
-        "campaign": ((r.get("campaign_matches") or {}).get("status") if isinstance(r.get("campaign_matches"), dict) else None),
+        "auth": dict(zip(("spf", "dkim", "dmarc"), c["auth"])),
+        "score": c["score"], "level": c["level"], "campaign": c["campaign"],
     }
 
 
@@ -155,34 +208,13 @@ class _UF:
             self.p[max(ra, rb)] = min(ra, rb)    # deterministic representative
 
 
-def _record_row(r):
-    """Every field reconstruct() reads from one result, as a JSON-able list (shared by the cache fingerprint and the tie-break)."""
-    p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
-    h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
-    ch = [x for x in (p.get("received_chain") or []) if isinstance(x, str)]
-    reg = [(str(e.get("id")), str(e.get("source_reference") or "")[:80]) for e in (r.get("evidence_register") or [])[:300] if isinstance(e, dict)]
-    cm = r.get("campaign_matches")
-    return [str(r.get("scan_id") or ""), str(r.get("name") or ""),
-            [str(x)[:300] for x in (p.get("message_ids") or [p.get("message_id")])], str(p.get("in_reply_to") or "")[:600],
-            str(p.get("references") or "")[:2000], str(p.get("date") or ""), str(p.get("from_addr") or ""), str(p.get("from_display") or ""),
-            str(p.get("reply_to") or ""), str(p.get("sender") or ""), str(p.get("return_path") or ""), str(p.get("to") or "")[:500],
-            str(p.get("cc") or "")[:500], str(p.get("subject") or "")[:300], (ch[0][:300], ch[-1][:300]) if ch else None,
-            [str(h.get(k) or "") for k in ("spf", "dkim", "dmarc")], reg, cm.get("status") if isinstance(cm, dict) else None,
-            r.get("score"), r.get("level")]
-
-
-def _record_digest(r):
-    """Deterministic digest of one record's actual data: the tie-breaker when scan id and name are equal. Records with equal digests
-    carry identical threading data, so their relative order cannot change any result."""
-    return hashlib.sha256(json.dumps(_record_row(r), sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()
-
-
 def input_fingerprint(cases):
-    """Deterministic SHA-256 over every field reconstruct() reads, for session-cache invalidation. Not random, not time based."""
-    rows = [_record_row(r) for r in (cases or []) if isinstance(r, dict) and "error" not in r]
-    rows.sort(key=lambda x: json.dumps(x, sort_keys=True, default=str))
-    blob = json.dumps([ENGINE_VERSION, MAX_EMAILS, rows], sort_keys=True, default=str)
-    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+    """Deterministic SHA-256 of the engine version, the configured limit and the digest of every record's canonical form (the SAME
+    normalisation reconstruct() consumes). Order independent, not random, not time based; any reconstruction-relevant change alters it."""
+    digs = sorted(_canon_digest(_canon(r)) for r in (cases or []) if isinstance(r, dict) and "error" not in r)
+    h = hashlib.sha256()
+    _feed(h, [ENGINE_VERSION, MAX_EMAILS, MAX_ID_VALUES, MAX_REGISTER_ENTRIES, digs])
+    return h.hexdigest()
 
 
 def reconstruct(cases, now=None):
@@ -191,11 +223,19 @@ def reconstruct(cases, now=None):
     src = [r for r in (cases or []) if isinstance(r, dict) and "error" not in r]
     input_count = len(src)
     truncated = input_count > MAX_EMAILS
-    if truncated:                                   # deterministic selection, independent of caller order
-        src = sorted(src, key=lambda r: (str(r.get("scan_id") or ""), str(r.get("name") or ""), _record_digest(r)))[:MAX_EMAILS]
-    nodes = [_node(i, r) for i, r in enumerate(src)]
-    for n, r in zip(nodes, src):
-        n["digest"] = _record_digest(r)
+    if truncated:
+        # Deterministic selection independent of caller order: rank every record by (scan id, name, digest of its canonical content),
+        # keeping only light tuples; canonical records are rebuilt for the selected ones only (bounded memory).
+        ranked = []
+        for i, r in enumerate(src):
+            c = _canon(r)
+            ranked.append((c["scan_id"], c["name"], _canon_digest(c), i))
+        ranked.sort()
+        chosen = [src[t[3]] for t in ranked[:MAX_EMAILS]]
+        canons = [_canon(r) for r in chosen]
+    else:
+        canons = [_canon(r) for r in src]
+    nodes = [_node(c, _canon_digest(c)) for c in canons]
     # Stable order independent of upload / insertion order.
     nodes.sort(key=lambda n: (n["msg_id"] or "~", n["scan_id"], n["name"], n["digest"]))   # digest = final deterministic tie-break
     for k, n in enumerate(nodes):
