@@ -30,7 +30,10 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
-ENGINE_VERSION = "8.3"
+ENGINE_VERSION = "8.4"
+# Verified against investigation_agent.scan_id_for(): "SC-" + the FIRST 32 hex chars (128 bits) of the SHA-256 of the original bytes, or ""
+# when no bytes were available. It is a TRUNCATED digest, never described as a full SHA-256. analyzer.py stores "" on failure; nothing else
+# (no random, name-based or timestamp fallback) produces a scan id. Anything not matching this exact shape is treated as "no fingerprint".
 _SCANID_RE = re.compile(r"^SC-[0-9a-f]{32}$")
 CATS = ("confirmed_structural", "suspicious", "normal_client_behaviour", "insufficient_evidence")
 
@@ -152,24 +155,31 @@ class _UF:
             self.p[max(ra, rb)] = min(ra, rb)    # deterministic representative
 
 
+def _record_row(r):
+    """Every field reconstruct() reads from one result, as a JSON-able list (shared by the cache fingerprint and the tie-break)."""
+    p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
+    h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
+    ch = [x for x in (p.get("received_chain") or []) if isinstance(x, str)]
+    reg = [(str(e.get("id")), str(e.get("source_reference") or "")[:80]) for e in (r.get("evidence_register") or [])[:300] if isinstance(e, dict)]
+    cm = r.get("campaign_matches")
+    return [str(r.get("scan_id") or ""), str(r.get("name") or ""),
+            [str(x)[:300] for x in (p.get("message_ids") or [p.get("message_id")])], str(p.get("in_reply_to") or "")[:600],
+            str(p.get("references") or "")[:2000], str(p.get("date") or ""), str(p.get("from_addr") or ""), str(p.get("from_display") or ""),
+            str(p.get("reply_to") or ""), str(p.get("sender") or ""), str(p.get("return_path") or ""), str(p.get("to") or "")[:500],
+            str(p.get("cc") or "")[:500], str(p.get("subject") or "")[:300], (ch[0][:300], ch[-1][:300]) if ch else None,
+            [str(h.get(k) or "") for k in ("spf", "dkim", "dmarc")], reg, cm.get("status") if isinstance(cm, dict) else None,
+            r.get("score"), r.get("level")]
+
+
+def _record_digest(r):
+    """Deterministic digest of one record's actual data: the tie-breaker when scan id and name are equal. Records with equal digests
+    carry identical threading data, so their relative order cannot change any result."""
+    return hashlib.sha256(json.dumps(_record_row(r), sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()
+
+
 def input_fingerprint(cases):
     """Deterministic SHA-256 over every field reconstruct() reads, for session-cache invalidation. Not random, not time based."""
-    rows = []
-    for r in (cases or []):
-        if not isinstance(r, dict) or "error" in r:
-            continue
-        p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
-        h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
-        ch = [x for x in (p.get("received_chain") or []) if isinstance(x, str)]
-        reg = [(str(e.get("id")), str(e.get("source_reference") or "")[:80]) for e in (r.get("evidence_register") or [])[:300] if isinstance(e, dict)]
-        cm = r.get("campaign_matches")
-        rows.append([str(r.get("scan_id") or ""), str(r.get("name") or ""),
-                     [str(x)[:300] for x in (p.get("message_ids") or [p.get("message_id")])], str(p.get("in_reply_to") or "")[:600],
-                     str(p.get("references") or "")[:2000], str(p.get("date") or ""), str(p.get("from_addr") or ""), str(p.get("from_display") or ""),
-                     str(p.get("reply_to") or ""), str(p.get("sender") or ""), str(p.get("return_path") or ""), str(p.get("to") or "")[:500],
-                     str(p.get("cc") or "")[:500], str(p.get("subject") or "")[:300], (ch[0][:300], ch[-1][:300]) if ch else None,
-                     [str(h.get(k) or "") for k in ("spf", "dkim", "dmarc")], reg, cm.get("status") if isinstance(cm, dict) else None,
-                     r.get("score"), r.get("level")])
+    rows = [_record_row(r) for r in (cases or []) if isinstance(r, dict) and "error" not in r]
     rows.sort(key=lambda x: json.dumps(x, sort_keys=True, default=str))
     blob = json.dumps([ENGINE_VERSION, MAX_EMAILS, rows], sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
@@ -182,10 +192,12 @@ def reconstruct(cases, now=None):
     input_count = len(src)
     truncated = input_count > MAX_EMAILS
     if truncated:                                   # deterministic selection, independent of caller order
-        src = sorted(src, key=lambda r: (str(r.get("scan_id") or ""), str(r.get("name") or "")))[:MAX_EMAILS]
+        src = sorted(src, key=lambda r: (str(r.get("scan_id") or ""), str(r.get("name") or ""), _record_digest(r)))[:MAX_EMAILS]
     nodes = [_node(i, r) for i, r in enumerate(src)]
+    for n, r in zip(nodes, src):
+        n["digest"] = _record_digest(r)
     # Stable order independent of upload / insertion order.
-    nodes.sort(key=lambda n: (n["msg_id"] or "~", n["scan_id"], n["name"]))
+    nodes.sort(key=lambda n: (n["msg_id"] or "~", n["scan_id"], n["name"], n["digest"]))   # digest = final deterministic tie-break
     for k, n in enumerate(nodes):
         n["key"] = "M%d" % (k + 1)
     thr = {"emails": len(nodes), "input_count": input_count, "processed": len(nodes), "limit": MAX_EMAILS, "truncated": truncated, "conversations": [], "findings": [], "edges": [],
@@ -193,7 +205,7 @@ def reconstruct(cases, now=None):
                "Relationships come only from Message-ID, In-Reply-To and References headers; subject, sender and domain never link messages.",
                "Messages not uploaded cannot be seen: a missing parent is reported as unavailable, not as tampering.",
                "Date/Received chronology depends on sender-controlled headers and server clocks; it is not proof of authorship order.",
-               "Duplicate detection relies on the scan id (SHA-256 of the original bytes): copies of one message with different transport headers are NOT merged and are reported as an ambiguous Message-ID.",
+               "Duplicate detection relies on the scan id (first 128 bits of the SHA-256 of the original bytes): copies of one message with different transport headers are NOT merged and are reported as an ambiguous Message-ID.",
                "Cc/Bcc recipients are not retained by the parser, so 'unexpected participant' findings are low confidence."]}
     if not nodes:
         return thr
@@ -255,7 +267,7 @@ def reconstruct(cases, now=None):
                 F("in_reply_to_not_last_reference", "normal_client_behaviour", "info", [n], "In-Reply-To", refs_, 0.4,
                   "The direct parent is present in References but is not its last entry (a reply to an earlier message in the chain, "
                   "or a client that reorders References). Both headers still agree on the ancestry.")
-    # Identity: result["scan_id"] is the SHA-256 of the ORIGINAL BYTES (investigation_agent.scan_id_for). Equal valid scan ids prove
+    # Identity: result["scan_id"] is the truncated (128-bit) SHA-256 of the ORIGINAL BYTES (investigation_agent.scan_id_for). Equal valid scan ids are treated as proof of
     # byte-identical messages. Nothing weaker (From/Subject/Date, body text) is accepted as proof; no content hash is invented.
     # Different or unavailable fingerprints under one Message-ID => the id is AMBIGUOUS and every message stays a separate node.
     canon, dup_of, ambiguous = {}, {}, set()
@@ -270,7 +282,7 @@ def reconstruct(cases, now=None):
                 uniq_nodes.append(g)
         if len(group) > len(uniq_nodes):
             F("duplicate_message", "normal_client_behaviour", "info", group, "Message-ID", [E(g, "Message-ID", mid) for g in group], 0.9,
-              "The same file (identical SHA-256 of the original bytes) was supplied more than once; it is merged as one node.")
+              "The same file (identical 128-bit truncated SHA-256 scan id of the original bytes) was supplied more than once; it is merged as one node.")
         if len(uniq_nodes) == 1:
             canon[mid] = uniq_nodes[0]
             continue
