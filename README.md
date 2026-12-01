@@ -857,3 +857,7 @@ The software is provided **"as is"**, without warranty of any kind.
 
 ## ⚠️ Security: rotate leaked secrets
 If any secret was ever hardcoded or committed (e.g. `client_secret_*.json`, Supabase keys), it remains in git history. **Rotate it immediately** (Google/Yandex/Microsoft OAuth client secrets, Supabase keys, VT/Groq/Cohere keys). Load secrets only via env vars / `.env` (see `.env.example`); never commit `.env` or `client_secret*.json`.
+
+## Phase 8 - Email Thread Reconstruction
+
+`thread_reconstruction.py` rebuilds conversations from Message-ID, In-Reply-To and References only (subject, sender and domain never link messages). It is local, deterministic and bounded (500 emails, 50 ids per header). Findings are classed confirmed structural / suspicious / normal client behaviour / insufficient evidence, cite quoted header evidence (TE#), and never change a score or verdict. `thread_ui.py` shows the panel in the dossier; the forensic report gains an *Email Thread Reconstruction* section. No database change or feature flag is required; results live in the session only.

@@ -299,6 +299,7 @@ from analyzer import analyze_all_samples, analyze_email
 import campaign_intel                      # Phase 3: tactic_summary() for the Attack DNA panel (pure)
 import entity_graph                        # Phase 4: edge_title() for the entity-graph panel (pure)
 import operator_detection_ui                # Phase 7: common operator panel (display-only)
+import thread_reconstruction, thread_ui      # Phase 8: email thread reconstruction (local, deterministic, display-only)
 from classifier import (
     load_or_train,
     maybe_retrain_from_feedback,
@@ -13412,7 +13413,7 @@ if active_panel == "Classification":
         if _bad_inputs:
             st.warning("**Manual review required.** Risk-input validation failed for: {}. These signals were treated as 0 and are not evidence that the message is safe.".format(
                 ", ".join("{} ({})".format(_b.get("input"), _b.get("problem")) for _b in _bad_inputs if isinstance(_b, dict))))
-        _reg_md = scan_evidence_md(result)
+        _reg_md = scan_evidence_md(result, thread=st.session_state.get("thread_reconstruction"))
         if _reg_md:
             with st.expander("Evidence register (scanner): IDs cited by the machine findings", expanded=False):
                 st.markdown("\n".join(_reg_md))
@@ -15142,6 +15143,18 @@ if active_panel == "Forensic Report":
             except Exception:
                 st.caption("The common operator panel could not be displayed for this message.")
 
+            # Phase 8: Email Thread Reconstruction over this session's analysed emails (header-based, local, never changes the score).
+            try:
+                _num_head(9, "Email Thread Reconstruction", "#38bdf8",
+                          "Conversation-level view from Message-ID / In-Reply-To / References \u00b7 never changes the score")
+                _thr = thread_reconstruction.reconstruct([r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r])
+                st.session_state["thread_reconstruction"] = _thr
+                thread_ui.render(st, _thr, key="thr_" + str(sel_hash)[:16], table=lambda _df: _render_polished_table(tone="#38bdf8", df=_df),
+                                 draw_graph=lambda _g: st.plotly_chart(_render_correlation_figure(_g, height=420), width="stretch",
+                                                                       key="thr_graph_" + str(sel_hash)[:16]))
+            except Exception:
+                st.caption("The thread reconstruction panel could not be displayed for this message.")
+
             st.caption(f"SHA-256 Cryptographic Evidence Hash: `{sel_hash}`")
 
         # --- BUILD RICH MARKDOWN STRING WITH TABLES ---
@@ -15298,7 +15311,7 @@ if active_panel == "Forensic Report":
         # prose is still free text and cites no IDs inline, but the genuine, non-invented evidence (S# ids) the scanner
         # produced for THIS email is attached to it, so the AI assessment is traceable to real supporting evidence.
         ai_md_core = ai_md  # AI text WITHOUT the evidence tail: the combined report already carries the register once, inside machine_md
-        _evidence_tail = scan_evidence_md(sel_res)
+        _evidence_tail = scan_evidence_md(sel_res, thread=st.session_state.get("thread_reconstruction"))
         if _evidence_tail:
             machine_md = machine_md + "\n" + "\n".join(_evidence_tail)
             if ai_markdown_body:

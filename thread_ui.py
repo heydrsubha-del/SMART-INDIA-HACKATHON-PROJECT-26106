@@ -1,0 +1,102 @@
+"""Phase 8 UI: display-only conversation investigation panel over thread_reconstruction.reconstruct() output.
+No reconstruction, database or network call happens here. Same table/graph helpers as the rest of the dashboard are
+injected by app.py (so theming follows the dashboard). Widget keys are all derived from `key`."""
+import pandas as pd
+
+import thread_reconstruction as tr
+
+VIEWS = ["Overview", "Thread explorer", "Manipulation analysis", "Evidence", "Thread graph"]
+_CAT = {"confirmed_structural": "Confirmed structural", "suspicious": "Suspicious pattern",
+        "normal_client_behaviour": "Normal client behaviour", "insufficient_evidence": "Insufficient evidence"}
+
+
+def _tree_lines(thr, conv):
+    kids = {}
+    for e in thr["edges"]:
+        if e.get("conversation") == conv["id"]:
+            kids.setdefault(e["target"] or "missing:" + str(e["target_id"]), []).append(e["source"])
+    out, seen = [], set()
+
+    def walk(k, depth):
+        if k in seen or len(out) > 300 or depth > 60:
+            return
+        seen.add(k)
+        m = conv["messages"].get(k, {})
+        label = ("[unavailable] " + k[8:]) if k.startswith("missing:") else "%s  %s  %s" % (k, m.get("from_addr") or "-", m.get("date_raw") or "no date")
+        out.append("%s%s" % ("    " * depth + ("\u2514\u2500 " if depth else ""), label))
+        for c in sorted(kids.get(k, []), key=lambda x: (conv["sequence"].index(x) if x in conv["sequence"] else 9999, x)):
+            walk(c, depth + 1)
+
+    tops = [k for k in conv["sequence"] if not any(e["source"] == k for e in thr["edges"])]
+    tops += ["missing:" + i for i in conv["missing_parents"]]
+    for t in tops:
+        walk(t, 0)
+    for k in conv["sequence"]:
+        if k not in seen:
+            walk(k, 0)
+    return out
+
+
+def render(st, thr, key, table, draw_graph=None):
+    """thr: reconstruct() result. table(df) draws a dataframe; draw_graph(G) draws a NetworkX graph."""
+    if not isinstance(thr, dict) or not thr.get("emails"):
+        st.caption("No analysed emails in this session yet. Thread reconstruction needs at least two messages.")
+        return
+    if thr.get("truncated"):
+        st.warning("Only the first %d emails were reconstructed (processing limit)." % tr.MAX_EMAILS)
+    convs = thr.get("conversations") or []
+    c = thr.get("counts") or {}
+    view = st.radio("Conversation view", VIEWS, horizontal=True, key=key + "_view", label_visibility="collapsed")
+    if view == "Overview":
+        a, b, d, e = st.columns(4)
+        a.metric("Emails", thr["emails"]); b.metric("Conversations", len(convs)); d.metric("Root messages", c.get("roots", 0)); e.metric("Replies", c.get("replies", 0))
+        a, b, d = st.columns(3)
+        a.metric("Orphaned messages", c.get("orphans", 0)); b.metric("Structural inconsistencies", c.get("confirmed_structural", 0)); d.metric("Suspicious patterns", c.get("suspicious", 0))
+        table(pd.DataFrame([{"Conversation": x["id"], "Subject": x["subject"][:70] or "(none)", "Messages": x["size"], "Duplicates": x["duplicates"],
+                             "Root": x["root"] or "not uploaded", "Orphans": len(x["orphans"]), "Branches": x["branches"],
+                             "Participants": len(x["participants"])} for x in convs[:100]]))
+        st.caption(" ".join(thr.get("limitations", [])[:2]))
+        return
+    labels = {x["id"]: "%s \u00b7 %s \u00b7 %d msg" % (x["id"], (x["subject"] or "(no subject)")[:40], x["size"]) for x in convs}
+    if view in ("Thread explorer", "Thread graph") and convs:
+        sel = st.selectbox("Conversation", list(labels), format_func=labels.get, key=key + "_conv")
+        conv = next(x for x in convs if x["id"] == sel)
+    if view == "Thread explorer":
+        st.code("\n".join(_tree_lines(thr, conv)) or "(empty)", language=None)
+        par = {e["source"]: e for e in thr["edges"]}
+        table(pd.DataFrame([{"#": i, "Message": k, "From": conv["messages"][k].get("from_addr") or "-",
+                             "Subject": (conv["messages"][k].get("subject") or "")[:60], "Date (as sent)": conv["messages"][k].get("date_raw") or "missing",
+                             "Date state": conv["messages"][k].get("dt_flag"), "Parent": (par[k]["target"] or "unavailable") if k in par else "root",
+                             "Relationship": par[k]["type"].replace("_", " ") if k in par else "-"}
+                            for i, k in enumerate(conv["sequence"][:200], 1)]))
+        st.caption("Ordered by the Date header (UTC), never by upload or database order. Participants: " +
+                   (", ".join(p["address"] for p in conv["participants"][:15]) or "n/a"))
+    elif view == "Manipulation analysis":
+        fs = thr.get("findings") or []
+        pick = st.multiselect("Show", [_CAT[k] for k in tr.CATS], default=[_CAT["confirmed_structural"], _CAT["suspicious"]], key=key + "_cat")
+        shown = [f for f in fs if _CAT[f["category"]] in pick][:300]
+        if not shown:
+            st.info("No findings in the selected categories. This is not proof that the conversations are genuine.")
+        else:
+            table(pd.DataFrame([{"Finding": f["id"], "Type": f["code"].replace("_", " "), "Category": _CAT[f["category"]], "Severity": f["severity"],
+                                 "Conversation": f.get("conversation") or "-", "Messages": ", ".join(f["messages"]), "Header": f["header"],
+                                 "Confidence": "%.2f" % f["confidence"], "Evidence": ", ".join(f["evidence"]), "Why": f["explanation"]} for f in shown]))
+        st.caption("Suspicious means worth review, not malicious. Findings never alter any scan score or verdict.")
+    elif view == "Evidence":
+        table(pd.DataFrame([{"Evidence": x["id"], "Message": x["message"], "Scan": x["name"], "Header": x["header"], "Original value": x["value"]}
+                            for x in (thr.get("evidence") or [])[:500]]))
+        edges = thr.get("edges") or []
+        if edges:
+            st.caption("Relationships (observed from headers)")
+            table(pd.DataFrame([{"Type": e["type"].replace("_", " "), "Child": e["source"], "Parent": e["target"] or "unavailable: %s" % e["target_id"],
+                                 "Header": e["header"], "Evidence": ", ".join(e["evidence"]), "Confidence": "%.2f" % e["confidence"],
+                                 "Provenance": e["provenance"], "Observed": e["observed_at"]} for e in edges[:500]]))
+    elif view == "Thread graph":
+        if draw_graph is None:
+            st.caption("Graph drawing is unavailable here; see the Thread explorer.")
+        else:
+            try:
+                draw_graph(tr.to_digraph(thr, conv["id"]))
+                st.caption("'!' marks messages with a confirmed or suspicious finding. Edge labels carry the supporting header and confidence.")
+            except Exception:
+                st.caption("The thread graph could not be drawn; the Evidence view is the complete record.")

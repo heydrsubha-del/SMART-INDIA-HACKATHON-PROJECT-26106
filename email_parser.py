@@ -204,6 +204,14 @@ def _attachments(msg):
     return out
 
 
+def _all_heads(msg, name, limit=5):
+    """Every occurrence of a header (bounded), never raising on malformed values."""
+    try:
+        return [str(v).strip() for v in msg.get_all(name, [])][:limit]
+    except Exception:
+        return []
+
+
 def parse_eml(data):
     """Parse raw .eml bytes/str into a dict of forensic fields."""
     if isinstance(data, str):
@@ -278,6 +286,12 @@ def parse_eml(data):
         "subject": head("Subject"),
         "date": head("Date"),
         "message_id": head("Message-ID"),
+        # Phase 8 (additive, raw values preserved for thread reconstruction)
+        "message_ids": _all_heads(msg, "Message-ID"),
+        "in_reply_to": head("In-Reply-To"),
+        "references": " ".join(_all_heads(msg, "References")),
+        "sender": parseaddr(head("Sender"))[1],
+        "cc": ", ".join(a for _, a in getaddresses([head("Cc")]) if a),
         "auth_results": " ".join(
             filter(None, [head("Authentication-Results"),
                           head("Received-SPF"),

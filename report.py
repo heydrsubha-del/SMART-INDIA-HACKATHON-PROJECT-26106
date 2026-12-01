@@ -368,7 +368,16 @@ def availability_md(reg):
     return out + [""]
 
 
-def scan_evidence_md(result):
+def thread_section_md(result, thread):
+    """Phase 8: Markdown for the conversation(s) containing this scan, from a precomputed thread_reconstruction.reconstruct() dict."""
+    try:
+        import thread_reconstruction as _tr
+        return _tr.thread_md(thread, (result or {}).get("scan_id")) if isinstance(thread, dict) else []
+    except Exception:
+        return []
+
+
+def scan_evidence_md(result, thread=None):
     """Markdown lines for the scanner evidence register and machine findings ([] for a result without a register).
     Evidence is defined once here; other sections reference IDs. NEVER raises: a malformed register is reported as such and
     rendered from its well-formed parts only, so a bad register cannot break (or hide) the rest of a report."""
@@ -390,7 +399,7 @@ def scan_evidence_md(result):
         out += ["### Machine findings", ""] + (ia.findings_table_md(fnd, reg) if fnd else ["_No structured machine findings were recorded._"])
         out += ["", "### Evidence", ""] + (ia.evidence_table_md(reg) if reg else ["_No evidence was recorded for this scan._"])
         out += ["", ia.EVIDENCE_LEGEND, ""] + availability_md(reg)
-        return out + campaign_intel_md(result) + entity_graph_md(result)
+        return out + campaign_intel_md(result) + entity_graph_md(result) + thread_section_md(result, thread)
     except Exception as exc:
         return head + ["> **Evidence register could not be rendered** (%s). It is unverified; scores and verdicts are unaffected." % type(exc).__name__, ""]
 
