@@ -29,7 +29,7 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
-ENGINE_VERSION = "8.7"
+ENGINE_VERSION = "8.8"
 # Verified against investigation_agent.scan_id_for(): "SC-" + the FIRST 32 hex chars (128 bits) of the SHA-256 of the original bytes, or ""
 # when no bytes were available. It is a TRUNCATED digest, never described as a full SHA-256. analyzer.py stores "" on failure; nothing else
 # (no random, name-based or timestamp fallback) produces a scan id. Anything not matching this exact shape is treated as "no fingerprint".
@@ -113,27 +113,62 @@ MAX_ID_VALUES = 50                # Message-ID header occurrences consumed per m
 MAX_REGISTER_ENTRIES = 300        # Evidence Register entries consumed per message
 
 
+def _sv(field, v):
+    """Expected string value: str (or a str subclass, normalised to an exact str) or None/"" for missing. Anything else is rejected
+    with a field-specific DigestValueError instead of being coerced with str(), which could make different objects collide."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return str.__str__(v)
+    raise DigestValueError("canonical field '%s': expected str or None, got %s" % (field, type(v).__name__))
+
+
 def _canon(r):
     """The ONE canonical, normalised view of a result: exactly the values reconstruct() reads, complete (no per-field truncation).
     Only the engine's own consumption bounds (MAX_ID_VALUES, MAX_REGISTER_ENTRIES, first/last Received hop) are applied here, so
-    the record digest, the cache fingerprint and _node() all consume this same definition."""
+    the record digest, the cache fingerprint and _node() all consume this same definition. Raises DigestValueError for unexpected
+    non-string values in string fields (documented missing values None and "" are accepted)."""
     p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
     h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
-    ch = [x for x in (p.get("received_chain") or []) if isinstance(x, str)] if isinstance(p.get("received_chain"), (list, tuple)) else []
+    chain = p.get("received_chain")
+    if chain is None or chain == []:
+        ch = []
+    elif isinstance(chain, (list, tuple)):
+        ch = [chain[0], chain[-1]]                               # only the first and last hops are consumed
+    else:
+        raise DigestValueError("canonical field 'received_chain': expected list of str, got %s" % type(chain).__name__)
+    rx = [_sv("received_chain[%s]" % w, x) for w, x in zip(("first", "last"), ch)]
+    mids_src = _hdr_all(p, "message_ids") or _hdr_all(p, "message_id")
+    mids = [_sv("message_ids", x) for x in mids_src[:MAX_ID_VALUES]]
+    regsrc = r.get("evidence_register")
+    if regsrc is None:
+        regsrc = []
+    elif not isinstance(regsrc, (list, tuple)):
+        raise DigestValueError("canonical field 'evidence_register': expected list, got %s" % type(regsrc).__name__)
+    reg = []
+    for e in regsrc:
+        if isinstance(e, dict) and isinstance(e.get("id"), str):          # entries without a str id are not consumed
+            reg.append([str.__str__(e["id"]), _sv("evidence_register.source_reference", e.get("source_reference"))])
+            if len(reg) >= MAX_REGISTER_ENTRIES:
+                break
+    auth = []
+    for k in ("spf", "dkim", "dmarc"):
+        v = _sv("headers.%s" % k, h.get(k))
+        auth.append((v or "none").lower())
     cm = r.get("campaign_matches")
     return {
-        "scan_id": str(r.get("scan_id") or ""), "name": str(r.get("name") or ""),
-        "message_ids": [str(x) for x in (_hdr_all(p, "message_ids") or _hdr_all(p, "message_id"))][:MAX_ID_VALUES],
-        "in_reply_to": str(p.get("in_reply_to") or ""), "references": str(p.get("references") or ""), "date": str(p.get("date") or ""),
-        "from_addr": str(p.get("from_addr") or ""), "from_display": str(p.get("from_display") or ""), "reply_to": str(p.get("reply_to") or ""),
-        "sender": str(p.get("sender") or ""), "return_path": str(p.get("return_path") or ""), "to": str(p.get("to") or ""), "cc": str(p.get("cc") or ""),
-        "subject": str(p.get("subject") or ""),
-        "rx": ([ch[0], ch[-1]] if ch else []),            # only the first and last Received hops are consumed
-        "auth": [str(h.get(k) or "none").lower() for k in ("spf", "dkim", "dmarc")],
-        "register": [[str(e.get("id")), str(e.get("source_reference") or "")] for e in (r.get("evidence_register") or [])
-                     if isinstance(e, dict) and isinstance(e.get("id"), str)][:MAX_REGISTER_ENTRIES] if isinstance(r.get("evidence_register"), (list, tuple)) else [],
-        "campaign": cm.get("status") if isinstance(cm, dict) else None,
-        "score": r.get("score"), "level": r.get("level"),
+        "scan_id": _sv("scan_id", r.get("scan_id")), "name": _sv("name", r.get("name")),
+        "message_ids": mids,
+        "in_reply_to": _sv("in_reply_to", p.get("in_reply_to")), "references": _sv("references", p.get("references")),
+        "date": _sv("date", p.get("date")),
+        "from_addr": _sv("from_addr", p.get("from_addr")), "from_display": _sv("from_display", p.get("from_display")),
+        "reply_to": _sv("reply_to", p.get("reply_to")), "sender": _sv("sender", p.get("sender")),
+        "return_path": _sv("return_path", p.get("return_path")), "to": _sv("to", p.get("to")), "cc": _sv("cc", p.get("cc")),
+        "subject": _sv("subject", p.get("subject")),
+        "rx": rx,
+        "auth": auth, "register": reg,
+        "campaign": (_sv("campaign_matches.status", cm.get("status")) or None) if isinstance(cm, dict) else None,
+        "score": r.get("score"), "level": r.get("level"),               # raw scalars; validated by the digest (int/float/str/bool/None)
     }
 
 
@@ -149,47 +184,51 @@ _MAX_DIGEST_DEPTH = 8
 
 
 def _feed(h, v, _depth=0):
-    """Length-prefixed, type-tagged streaming hash input.
-    SUPPORTED values: None, bool, str, int, float, bytes/bytearray, list/tuple of supported values, and dict with STR keys and supported
-    values (the canonical record itself only uses str, list, None and the raw score/level scalars). Anything else raises DigestValueError:
-    a type name alone would make different values collide, and repr()/ids are not stable. bool is tested before int (bool subclasses
-    int). Floats: exact hex form; nan, inf, -inf tagged explicitly; -0.0 hashes like 0.0. Dicts are hashed in sorted-key order, so
-    insertion order never matters, and keys must be str so two different keys can never normalise to the same text."""
+    """Length-prefixed, type-tagged streaming hash input with a DISTINCT tag per supported type and EXACT built-in type checks (a
+    subclass such as numpy.float64 or a str subclass is rejected, so it cannot slip past the policy).
+      N none | B0/B1 bool | S str | I int | F float | Y bytes | A bytearray | L list | T tuple | D dict (str keys only)
+    bool is its own exact type (never reaches the int branch). Floats: exact hex form; nan/inf/-inf tagged; -0.0 hashes like 0.0.
+    Dicts are hashed in sorted-key order (keys must be str, so they are unique and never collapse); insertion order is irrelevant.
+    Unsupported values raise DigestValueError; repr(), ids and addresses are never used."""
+    t = type(v)
     if v is None:
         h.update(b"N;")
-    elif isinstance(v, bool):
+    elif t is bool:
         h.update(b"B1;" if v else b"B0;")
-    elif isinstance(v, str):
+    elif t is str:
         b = v.encode("utf-8", "surrogatepass")
         h.update(b"S%d:" % len(b)); h.update(b)
-    elif isinstance(v, int):
-        t = str(v).encode("ascii")
-        h.update(b"I%d:" % len(t)); h.update(t)
-    elif isinstance(v, float):
+    elif t is int:
+        x = str(v).encode("ascii")
+        h.update(b"I%d:" % len(x)); h.update(x)
+    elif t is float:
         if v != v:
-            t = b"nan"
+            x = b"nan"
         elif v in (float("inf"), float("-inf")):
-            t = b"inf" if v > 0 else b"-inf"
+            x = b"inf" if v > 0 else b"-inf"
         else:
-            t = (0.0 if v == 0 else v).hex().encode("ascii")
-        h.update(b"F%d:" % len(t)); h.update(t)
-    elif isinstance(v, (bytes, bytearray)):
-        h.update(b"Y%d:" % len(v)); h.update(bytes(v))
-    elif isinstance(v, (list, tuple, dict)):
+            x = (0.0 if v == 0 else v).hex().encode("ascii")
+        h.update(b"F%d:" % len(x)); h.update(x)
+    elif t is bytes:
+        h.update(b"Y%d:" % len(v)); h.update(v)
+    elif t is bytearray:
+        h.update(b"A%d:" % len(v)); h.update(bytes(v))
+    elif t in (list, tuple, dict):
         if _depth >= _MAX_DIGEST_DEPTH:
             raise DigestValueError("value nested deeper than %d levels" % _MAX_DIGEST_DEPTH)
-        if isinstance(v, dict):
-            if not all(isinstance(k, str) for k in v):
-                raise DigestValueError("dict keys must be str (got %s)" % sorted({type(k).__name__ for k in v if not isinstance(k, str)})[0])
+        if t is dict:
+            bad = sorted({type(k).__name__ for k in v if type(k) is not str})
+            if bad:
+                raise DigestValueError("dict keys must be str (got %s)" % bad[0])
             h.update(b"D%d:" % len(v))
-            for k in sorted(v):                       # str keys are unique, so the order is total and insertion independent
+            for k in sorted(v):
                 _feed(h, k, _depth + 1); _feed(h, v[k], _depth + 1)
         else:
-            h.update(b"L%d:" % len(v))
+            h.update((b"L%d:" if t is list else b"T%d:") % len(v))
             for x in v:
                 _feed(h, x, _depth + 1)
     else:
-        raise DigestValueError("unsupported value type %s" % type(v).__name__)
+        raise DigestValueError("unsupported value type %s" % t.__name__)
 
 
 def _canon_digest(c):
