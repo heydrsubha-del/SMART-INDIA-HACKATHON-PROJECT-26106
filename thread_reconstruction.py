@@ -135,13 +135,13 @@ def _scalar(field, v):
 
 
 def _dict_field(r, key):
-    """Optional dict-valued analyzer field: absent/None -> {}; present but not a dict -> DigestValueError (never silently {})."""
+    """Optional dict-valued analyzer field: absent/None -> {}; present but not an EXACT dict -> DigestValueError (never silently {})."""
     v = r.get(key)
     if v is None:
         return {}
-    if type(v) is dict or isinstance(v, dict):
+    if type(v) is dict:                       # exact built-in type: subclasses could override access/iteration
         return v
-    raise DigestValueError("canonical field '%s': expected a dict, got %s" % (key, type(v).__name__))
+    raise DigestValueError("canonical field '%s': expected a plain dict, got %s" % (key, type(v).__name__))
 
 
 def _id_values(p):
@@ -150,7 +150,7 @@ def _id_values(p):
         v = p.get(key)
         if v is None:
             continue
-        if isinstance(v, (list, tuple)):
+        if type(v) in (list, tuple):
             vals = list(v[:MAX_ID_VALUES])
         elif isinstance(v, str):
             vals = [v] if v else []
@@ -167,35 +167,39 @@ def _canon(r):
     the record digest, the cache fingerprint and _node() all consume this same definition.
     Absent optional fields (missing or None) are accepted; PRESENT but malformed values (wrong container or scalar type) raise a
     field-specific DigestValueError. Nothing is coerced with str()."""
+    if type(r) is not dict:
+        raise DigestValueError("result record: expected a plain dict, got %s" % type(r).__name__)
     p = _dict_field(r, "parsed")
     h = _dict_field(r, "headers")
     chain = p.get("received_chain")
     if chain is None:
         ch = []
-    elif isinstance(chain, (list, tuple)):
+    elif type(chain) in (list, tuple):
         ch = [chain[0], chain[-1]] if len(chain) else []          # only the first and last hops are consumed
     else:
-        raise DigestValueError("canonical field 'received_chain': expected a list of str, got %s" % type(chain).__name__)
+        raise DigestValueError("canonical field 'received_chain': expected a plain list/tuple of str, got %s" % type(chain).__name__)
     rx = [_sv("received_chain[%s]" % w, x) for w, x in zip(("first", "last"), ch)]
     mids = _id_values(p)
     regsrc = r.get("evidence_register")
     if regsrc is None:
         regsrc = []
-    elif not isinstance(regsrc, (list, tuple)):
-        raise DigestValueError("canonical field 'evidence_register': expected a list, got %s" % type(regsrc).__name__)
+    elif type(regsrc) not in (list, tuple):
+        raise DigestValueError("canonical field 'evidence_register': expected a plain list/tuple, got %s" % type(regsrc).__name__)
+    # BOUND: at most MAX_REGISTER_ENTRIES entries are EXAMINED (not merely retained), so a huge or junk-filled register cannot cause
+    # unbounded iteration. Examined entries must be plain dicts; one without a str "id" is not consumed (skipped); anything else raises.
     reg = []
-    for e in regsrc:
-        if isinstance(e, dict) and isinstance(e.get("id"), str):          # entries without a str id are not consumed
+    for e in regsrc[:MAX_REGISTER_ENTRIES]:
+        if type(e) is not dict:
+            raise DigestValueError("canonical field 'evidence_register': entry must be a plain dict, got %s" % type(e).__name__)
+        if isinstance(e.get("id"), str):
             reg.append([str.__str__(e["id"]), _sv("evidence_register.source_reference", e.get("source_reference"))])
-            if len(reg) >= MAX_REGISTER_ENTRIES:
-                break
     auth = []
     for k in ("spf", "dkim", "dmarc"):
         v = _sv("headers.%s" % k, h.get(k))
         auth.append((v or "none").lower())
     cm = r.get("campaign_matches")
-    if cm is not None and not isinstance(cm, dict):
-        raise DigestValueError("canonical field 'campaign_matches': expected a dict, got %s" % type(cm).__name__)
+    if cm is not None and type(cm) is not dict:
+        raise DigestValueError("canonical field 'campaign_matches': expected a plain dict, got %s" % type(cm).__name__)
     return {
         "scan_id": _sv("scan_id", r.get("scan_id")), "name": _sv("name", r.get("name")),
         "message_ids": mids,
