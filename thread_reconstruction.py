@@ -123,28 +123,66 @@ def _sv(field, v):
     raise DigestValueError("canonical field '%s': expected str or None, got %s" % (field, type(v).__name__))
 
 
+def _scalar(field, v):
+    """score / level: analyzer scalars. Accepts None, bool, int, float, str (a str subclass is normalised to a plain str); anything else
+    -- containers, bytes, arbitrary objects, int/float subclasses -- raises a field-specific DigestValueError."""
+    t = type(v)
+    if v is None or t in (bool, int, float):
+        return v
+    if isinstance(v, str):
+        return str.__str__(v)
+    raise DigestValueError("canonical field '%s': expected a scalar (None, bool, int, float or str), got %s" % (field, t.__name__))
+
+
+def _dict_field(r, key):
+    """Optional dict-valued analyzer field: absent/None -> {}; present but not a dict -> DigestValueError (never silently {})."""
+    v = r.get(key)
+    if v is None:
+        return {}
+    if type(v) is dict or isinstance(v, dict):
+        return v
+    raise DigestValueError("canonical field '%s': expected a dict, got %s" % (key, type(v).__name__))
+
+
+def _id_values(p):
+    """Message-ID occurrences: 'message_ids' (list) if it has values, else 'message_id' (str), as before; malformed containers rejected."""
+    for key in ("message_ids", "message_id"):
+        v = p.get(key)
+        if v is None:
+            continue
+        if isinstance(v, (list, tuple)):
+            vals = list(v[:MAX_ID_VALUES])
+        elif isinstance(v, str):
+            vals = [v] if v else []
+        else:
+            raise DigestValueError("canonical field '%s': expected str or list of str, got %s" % (key, type(v).__name__))
+        if vals:
+            return [_sv(key, x) for x in vals]
+    return []
+
+
 def _canon(r):
     """The ONE canonical, normalised view of a result: exactly the values reconstruct() reads, complete (no per-field truncation).
     Only the engine's own consumption bounds (MAX_ID_VALUES, MAX_REGISTER_ENTRIES, first/last Received hop) are applied here, so
-    the record digest, the cache fingerprint and _node() all consume this same definition. Raises DigestValueError for unexpected
-    non-string values in string fields (documented missing values None and "" are accepted)."""
-    p = r.get("parsed") if isinstance(r.get("parsed"), dict) else {}
-    h = r.get("headers") if isinstance(r.get("headers"), dict) else {}
+    the record digest, the cache fingerprint and _node() all consume this same definition.
+    Absent optional fields (missing or None) are accepted; PRESENT but malformed values (wrong container or scalar type) raise a
+    field-specific DigestValueError. Nothing is coerced with str()."""
+    p = _dict_field(r, "parsed")
+    h = _dict_field(r, "headers")
     chain = p.get("received_chain")
-    if chain is None or chain == []:
+    if chain is None:
         ch = []
     elif isinstance(chain, (list, tuple)):
-        ch = [chain[0], chain[-1]]                               # only the first and last hops are consumed
+        ch = [chain[0], chain[-1]] if len(chain) else []          # only the first and last hops are consumed
     else:
-        raise DigestValueError("canonical field 'received_chain': expected list of str, got %s" % type(chain).__name__)
+        raise DigestValueError("canonical field 'received_chain': expected a list of str, got %s" % type(chain).__name__)
     rx = [_sv("received_chain[%s]" % w, x) for w, x in zip(("first", "last"), ch)]
-    mids_src = _hdr_all(p, "message_ids") or _hdr_all(p, "message_id")
-    mids = [_sv("message_ids", x) for x in mids_src[:MAX_ID_VALUES]]
+    mids = _id_values(p)
     regsrc = r.get("evidence_register")
     if regsrc is None:
         regsrc = []
     elif not isinstance(regsrc, (list, tuple)):
-        raise DigestValueError("canonical field 'evidence_register': expected list, got %s" % type(regsrc).__name__)
+        raise DigestValueError("canonical field 'evidence_register': expected a list, got %s" % type(regsrc).__name__)
     reg = []
     for e in regsrc:
         if isinstance(e, dict) and isinstance(e.get("id"), str):          # entries without a str id are not consumed
@@ -156,6 +194,8 @@ def _canon(r):
         v = _sv("headers.%s" % k, h.get(k))
         auth.append((v or "none").lower())
     cm = r.get("campaign_matches")
+    if cm is not None and not isinstance(cm, dict):
+        raise DigestValueError("canonical field 'campaign_matches': expected a dict, got %s" % type(cm).__name__)
     return {
         "scan_id": _sv("scan_id", r.get("scan_id")), "name": _sv("name", r.get("name")),
         "message_ids": mids,
@@ -167,8 +207,8 @@ def _canon(r):
         "subject": _sv("subject", p.get("subject")),
         "rx": rx,
         "auth": auth, "register": reg,
-        "campaign": (_sv("campaign_matches.status", cm.get("status")) or None) if isinstance(cm, dict) else None,
-        "score": r.get("score"), "level": r.get("level"),               # raw scalars; validated by the digest (int/float/str/bool/None)
+        "campaign": (_sv("campaign_matches.status", cm.get("status")) or None) if cm is not None else None,
+        "score": _scalar("score", r.get("score")), "level": _scalar("level", r.get("level")),
     }
 
 
