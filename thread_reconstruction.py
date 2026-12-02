@@ -741,7 +741,11 @@ def thread_md(thr, scan_id=None, limit=40):
     try:
         if not isinstance(thr, dict) or not thr.get("conversations"):
             return []
-        convs = [c for c in thr["conversations"] if not scan_id or any(m.get("scan_id") == scan_id for m in c["messages"].values())]
+        # scan_id None = explicit whole-batch view (every conversation). A given-but-empty scan id means the caller has no usable id
+        # for ONE message: it must never fall back to "everything", and "" must not match messages that merely lack a scan id.
+        if scan_id is not None and not (isinstance(scan_id, str) and scan_id.strip()):
+            return []
+        convs = [c for c in thr["conversations"] if scan_id is None or any(m.get("scan_id") == scan_id for m in c["messages"].values())]
         if not convs:
             return []
         out = ["", "## Email Thread Reconstruction", ""]
@@ -756,11 +760,11 @@ def thread_md(thr, scan_id=None, limit=40):
                     "- Root: %s" % (c["root"] and "%s (%s)" % (c["root"], c["messages"][c["root"]].get("msg_id")) or "not in the uploaded set"),
                     "- Messages: %d (duplicates merged: %d) - orphaned: %d - missing parents: %d" % (c["size"], c["duplicates"], len(c["orphans"]), len(c["missing_parents"])),
                     "- Participants: " + _c(", ".join("%s%s" % (p["address"], " (%s)" % p["display"] if p["display"] else "") for p in c["participants"][:20]) or "n/a"), "",
-                    "| # | Message | From | Date (as sent) | Parent |", "|---|---|---|---|---|"]
+                    "| # | Message | Scan | From | Date (as sent) | Parent |", "|---|---|---|---|---|---|"]
             par = {e["source"]: e for e in thr["edges"]}
             for i, k in enumerate(c["sequence"][:limit], 1):
                 m, e = c["messages"][k], par.get(k)
-                out.append("| %d | %s | %s | %s | %s |" % (i, k, _c(m.get("from_addr") or "-"), _c(str(m.get("date_raw") or "-")[:40]),
+                out.append("| %d | %s | %s | %s | %s | %s |" % (i, k, _c(m.get("scan_id") or m.get("name") or "-"), _c(m.get("from_addr") or "-"), _c(str(m.get("date_raw") or "-")[:40]),
                                                             ("%s (%s, TE:%s)" % (e["target"] or "unavailable", e["type"], ",".join(e["evidence"]))) if e else "root"))
             fs = [f for f in thr["findings"] if f.get("conversation") == c["id"]]
             if fs:
@@ -778,3 +782,19 @@ def thread_md(thr, scan_id=None, limit=40):
         return out
     except Exception as exc:
         return ["", "> **Thread reconstruction could not be rendered** (%s). Scores and verdicts are unaffected." % type(exc).__name__, ""]
+
+
+def batch_thread_md(thr):
+    """Whole-batch appendix: EVERY reconstructed conversation exactly once (conversation ids are the only dedup key), complete up to the
+    engine's own 500-message bound. Emails with no Message-ID or no scan id appear as their own conversation. [] when nothing to show."""
+    return thread_md(thr, None, limit=MAX_EMAILS)
+
+
+def conversation_ids(thr, scan_id):
+    """Explicit conversation ids containing the message with this scan id ([] for a missing/empty id: no guessing)."""
+    try:
+        if not (isinstance(scan_id, str) and scan_id.strip()) or not isinstance(thr, dict):
+            return []
+        return [c["id"] for c in thr.get("conversations", []) if any(m.get("scan_id") == scan_id for m in c["messages"].values())]
+    except Exception:
+        return []

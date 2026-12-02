@@ -657,6 +657,95 @@ class ReportEvidence(ScanBase):
         self.assertRegex(src[src.index("def _classification"):][:9000], r"scan_evidence_md\(result\b")
 
 
+class ThreadBatchReports(ScanBase):
+    """Phase 8: per-email thread isolation, one copy of each conversation in aggregate batch downloads, per-scan register separation."""
+
+    def mail(self, mid, frm, irt=None, refs=None, day=1, subject="Invoice"):
+        lines = ["From: %s" % frm, "To: v@example.com", "Subject: %s" % subject,
+                 "Date: Mon, %02d Jan 2024 10:00:00 +0000" % day, "Message-ID: <%s@example.com>" % mid]
+        if irt:
+            lines.append("In-Reply-To: <%s@example.com>" % irt)
+        if refs:
+            lines.append("References: " + " ".join("<%s@example.com>" % x for x in refs))
+        raw = ("\r\n".join(lines) + "\r\n\r\nPlease review document %s." % mid).encode()
+        return analyzer.analyze_email(raw, mid + ".eml")
+
+    def conv_a(self):                       # three messages, two senders, one chain
+        a1 = self.mail("a1", "alice@example.com", day=1)
+        a2 = self.mail("a2", "bob@example.net", irt="a1", refs=["a1"], day=2)
+        a3 = self.mail("a3", "alice@example.com", irt="a2", refs=["a1", "a2"], day=3)
+        return a1, a2, a3
+
+    def conv_b(self):
+        b1 = self.mail("b1", "carol@example.org", day=4, subject="Other thread")
+        b2 = self.mail("b2", "dan@example.io", irt="b1", refs=["b1"], day=5, subject="Other thread")
+        return b1, b2
+
+    def test_three_message_conversation_appears_once_in_the_batch_appendix(self):
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        md = "\n".join(TR.batch_thread_md(TR.reconstruct([a3, a1, a2])))
+        self.assertEqual(md.count("### CONV-"), 1)
+        for r in (a1, a2, a3):
+            self.assertIn(r["scan_id"], md)
+
+    def test_two_independent_conversations_each_appear_once(self):
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        b1, b2 = self.conv_b()
+        md = "\n".join(TR.batch_thread_md(TR.reconstruct([b2, a3, a1, b1, a2])))
+        self.assertEqual(md.count("### CONV-"), 2)
+        self.assertIn("Other thread", md)                                       # both conversations present, each as one block
+        for r in (a1, a2, a3, b1, b2):
+            self.assertIn(r["scan_id"], md)
+
+    def test_missing_scan_id_never_exposes_unrelated_conversations(self):
+        import thread_reconstruction as TR
+        x = self.mail("x1", "xavier@example.com", day=6, subject="Unrelated X")
+        y = self.mail("y1", "yolanda@example.com", day=7, subject="Unrelated Y")
+        x["scan_id"] = ""
+        y.pop("scan_id", None)
+        thr = TR.reconstruct([x, y])
+        self.assertEqual(report.thread_section_md(x, thr), [])
+        self.assertEqual(report.thread_section_md(y, thr), [])
+        self.assertNotIn("yolanda@example.com", "\n".join(report.scan_evidence_md(x, thread=thr)))
+        self.assertNotIn("xavier@example.com", "\n".join(report.scan_evidence_md(y, thread=thr)))
+        self.assertEqual(TR.thread_md(thr, ""), [])                      # an empty filter is not "show everything"
+        self.assertEqual(TR.conversation_ids(thr, ""), [])
+        self.assertEqual("\n".join(TR.batch_thread_md(thr)).count("### CONV-"), 2)   # the explicit whole-batch view still shows both
+
+    def test_valid_single_email_report_shows_its_own_complete_conversation_only(self):
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        b1, b2 = self.conv_b()
+        thr = TR.reconstruct([a1, a2, a3, b1, b2])
+        sec = "\n".join(report.thread_section_md(a2, thr))
+        self.assertEqual(sec.count("### CONV-"), 1)
+        for r in (a1, a2, a3):
+            self.assertIn(r["scan_id"], sec)
+        for r in (b1, b2):
+            self.assertNotIn(r["scan_id"], sec)
+
+    def test_evidence_registers_stay_separate_per_scan(self):
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        thr = TR.reconstruct([a1, a2, a3])
+        self.assertNotEqual(a1["scan_id"], a2["scan_id"])
+        for r in (a1, a2):
+            self.assertTrue(r["evidence_register"])
+            self.assertTrue(all(e["scan_id"] == r["scan_id"] for e in r["evidence_register"]))
+            core = report.scan_evidence_md(r)
+            full = report.scan_evidence_md(r, thread=thr)
+            self.assertEqual(full[:len(core)], core)                         # the register itself is untouched
+            self.assertEqual(full[len(core):], report.thread_section_md(r, thr))   # the thread section is appended exactly once
+
+    def test_batch_downloads_use_one_appendix_not_per_email_thread_sections(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8").read()
+        self.assertIn("batch_thread_md(", src)
+        self.assertNotIn("thread=_batch_thr", src)                           # no per-email thread sections in the batch workflow
+        self.assertEqual(src.count("{_thread_block}"), 3)                    # AI-only, machine-only and combined: one appendix each
+
+
 class PanelEvidence(unittest.TestCase):
     """investigation_panel imports Streamlit at module level, so it is imported against a stub and driven through a recorder."""
 

@@ -13032,6 +13032,11 @@ if active_panel == "AI Threat Analysis":
                         _batch_thr = thread_reconstruction.reconstruct(_batch_valid)
                     except Exception:
                         _batch_thr = None
+                    def _batch_conv_ref(_res):
+                        # explicit conversation ids only (scan-id lookup in the reconstructed batch); "" when the email has no usable scan id
+                        _ids = thread_reconstruction.conversation_ids(_batch_thr, _res.get("scan_id"))
+                        return ("\n\n_Email thread: " + ", ".join(_ids) + " (complete conversation in the Email Thread Reconstruction appendix of this download)._") if _ids else ""
+                    _batch_thread_appendix = "\n".join(thread_reconstruction.batch_thread_md(_batch_thr)) if _batch_thr else ""
                     _batch_machine_sections = []
                     for _bi in _batch_items_for_dl:
                         _bi_result = _bi.get("result")
@@ -13045,7 +13050,8 @@ if active_panel == "AI Threat Analysis":
                         try:
                             _batch_machine_sections.append(
                                 f"{_bi_header}\n\n"
-                                + build_report(_bi_result, _bi.get("_raw"), analyst="ALGORITHMISTIC automated triage", thread=_batch_thr)
+                                + build_report(_bi_result, _bi.get("_raw"), analyst="ALGORITHMISTIC automated triage")
+                                + _batch_conv_ref(_bi_result)
                                 + "\n\n## Origin Intelligence Assessment\n\n"
                                 + _origin_intel_markdown(_bi_result, _bi.get("_raw"),
                                                          hashlib.sha256(_bi["_raw"]).hexdigest() if _bi.get("_raw") else None)
@@ -13069,7 +13075,7 @@ if active_panel == "AI Threat Analysis":
                         _bi_result = _bi.get("result")
                         if not _bi_result or "error" in _bi_result:
                             continue
-                        _bi_tail = scan_evidence_md(_bi_result, thread=_batch_thr)
+                        _bi_tail = scan_evidence_md(_bi_result)
                         if _bi_tail:
                             _ai_evidence_refs.append(
                                 f"### Email #{_bi.get('position')} (CSV Row {_bi.get('row')})\n\n" + "\n".join(_bi_tail)
@@ -13083,21 +13089,24 @@ if active_panel == "AI Threat Analysis":
                     _batch_machine_body = redact_md(_batch_machine_body, _batch_results)
                     cleaned_summary = redact_md(cleaned_summary, _batch_results)
                     _ai_evidence_refs_md = redact_md(_ai_evidence_refs_md, _batch_results)
+                    _batch_thread_appendix = redact_md(_batch_thread_appendix, _batch_results) if _batch_thread_appendix else ""
+                    # One copy of every reconstructed conversation (explicit conversation ids), appended once to each aggregate download below.
+                    _thread_block = ("\n\n---\n\n" + _batch_thread_appendix) if _batch_thread_appendix else ""
                     ai_only_batch_md = (
                         f"# ALGORITHMISTIC - MULTI-EMAIL CAMPAIGN ASSESSMENT\n\n"
                         f"**Total Emails Assessed:** {saved_batch.get('count')}\n\n"
-                        f"## AI Campaign Summary\n\n{cleaned_summary}{_ai_evidence_refs_md}"
+                        f"## AI Campaign Summary\n\n{cleaned_summary}{_ai_evidence_refs_md}{_thread_block}"
                     )
                     machine_only_batch_md = (
                         f"# ALGORITHMISTIC - MULTI-EMAIL MACHINE FORENSIC REPORT\n\n"
                         f"**Total Emails Assessed:** {saved_batch.get('count')}\n\n---\n\n"
-                        f"{_batch_machine_body}"
+                        f"{_batch_machine_body}{_thread_block}"
                     )
                     combined_batch_md = (
                         f"# ALGORITHMISTIC - MULTI-EMAIL COMBINED FORENSIC + AI REPORT\n\n"
                         f"**Total Emails Assessed:** {saved_batch.get('count')}\n\n"
                         f"## AI Campaign Summary\n\n{cleaned_summary}\n\n---\n\n"
-                        f"## Per-Email Machine Forensic Reports\n\n{_batch_machine_body}"
+                        f"## Per-Email Machine Forensic Reports\n\n{_batch_machine_body}{_thread_block}"
                     )
 
                     _count_tag = saved_batch.get('count')

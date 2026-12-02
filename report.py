@@ -372,7 +372,10 @@ def thread_section_md(result, thread):
     """Phase 8: Markdown for the conversation(s) containing this scan, from a precomputed thread_reconstruction.reconstruct() dict."""
     try:
         import thread_reconstruction as _tr
-        return _tr.thread_md(thread, (result or {}).get("scan_id")) if isinstance(thread, dict) else []
+        sid = (result or {}).get("scan_id")
+        if not (isinstance(sid, str) and sid.strip()) or not isinstance(thread, dict):
+            return []                      # no usable scan id: never fall back to rendering every conversation
+        return _tr.thread_md(thread, sid)
     except Exception:
         return []
 
