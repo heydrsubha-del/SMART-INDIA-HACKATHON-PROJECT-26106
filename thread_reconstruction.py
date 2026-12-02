@@ -329,10 +329,25 @@ class _UF:
             self.p[max(ra, rb)] = min(ra, rb)    # deterministic representative
 
 
+def _accepted(cases):
+    """The single input-record filter shared by input_fingerprint() and reconstruct().
+    Contract: `cases` is an iterable of analyzer result records. Each record must be a PLAIN dict (dict subclasses and non-dicts raise
+    DigestValueError naming the position). A plain dict containing the key "error" is an analyzer error result: it is intentionally
+    skipped, never a failure. Everything else is returned for canonicalisation."""
+    out = []
+    for i, r in enumerate(cases or []):
+        if type(r) is not dict:
+            raise DigestValueError("input record %d: expected a plain dict analyzer result, got %s" % (i, type(r).__name__))
+        if "error" in r:
+            continue
+        out.append(r)
+    return out
+
+
 def input_fingerprint(cases):
     """Deterministic SHA-256 of the engine version, the configured limit and the digest of every record's canonical form (the SAME
     normalisation reconstruct() consumes). Order independent, not random, not time based; any reconstruction-relevant change alters it."""
-    digs = sorted(_canon_digest(_canon(r)) for r in (cases or []) if isinstance(r, dict) and "error" not in r)
+    digs = sorted(_canon_digest(_canon(r)) for r in _accepted(cases))
     h = hashlib.sha256()
     _feed(h, [ENGINE_VERSION, MAX_EMAILS, MAX_ID_VALUES, MAX_REGISTER_ENTRIES, digs])
     return h.hexdigest()
@@ -341,7 +356,7 @@ def input_fingerprint(cases):
 def reconstruct(cases, now=None):
     """cases: iterable of analyzer result dicts (never mutated). Deterministic apart from the observation timestamp."""
     now = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
-    src = [r for r in (cases or []) if isinstance(r, dict) and "error" not in r]
+    src = _accepted(cases)
     input_count = len(src)
     truncated = input_count > MAX_EMAILS
     if truncated:
