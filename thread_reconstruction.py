@@ -29,7 +29,7 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
-ENGINE_VERSION = "8.6"
+ENGINE_VERSION = "8.7"
 # Verified against investigation_agent.scan_id_for(): "SC-" + the FIRST 32 hex chars (128 bits) of the SHA-256 of the original bytes, or ""
 # when no bytes were available. It is a TRUNCATED digest, never described as a full SHA-256. analyzer.py stores "" on failure; nothing else
 # (no random, name-based or timestamp fallback) produces a scan id. Anything not matching this exact shape is treated as "no fingerprint".
@@ -141,9 +141,20 @@ _CANON_ORDER = ("scan_id", "name", "message_ids", "in_reply_to", "references", "
                 "return_path", "to", "cc", "subject", "rx", "auth", "register", "campaign", "score", "level")
 
 
+class DigestValueError(TypeError):
+    """Raised when a canonical record holds a value the digest cannot represent unambiguously (fail closed, never guess)."""
+
+
+_MAX_DIGEST_DEPTH = 8
+
+
 def _feed(h, v, _depth=0):
-    """Length-prefixed, type-tagged streaming hash input: unambiguous framing, no large intermediate serialisation, and no dependence
-    on memory addresses or arbitrary object representations. bool is tested before int (bool subclasses int)."""
+    """Length-prefixed, type-tagged streaming hash input.
+    SUPPORTED values: None, bool, str, int, float, bytes/bytearray, list/tuple of supported values, and dict with STR keys and supported
+    values (the canonical record itself only uses str, list, None and the raw score/level scalars). Anything else raises DigestValueError:
+    a type name alone would make different values collide, and repr()/ids are not stable. bool is tested before int (bool subclasses
+    int). Floats: exact hex form; nan, inf, -inf tagged explicitly; -0.0 hashes like 0.0. Dicts are hashed in sorted-key order, so
+    insertion order never matters, and keys must be str so two different keys can never normalise to the same text."""
     if v is None:
         h.update(b"N;")
     elif isinstance(v, bool):
@@ -160,29 +171,35 @@ def _feed(h, v, _depth=0):
         elif v in (float("inf"), float("-inf")):
             t = b"inf" if v > 0 else b"-inf"
         else:
-            t = (0.0 if v == 0 else v).hex().encode("ascii")      # exact, locale-free; -0.0 and 0.0 hash alike
+            t = (0.0 if v == 0 else v).hex().encode("ascii")
         h.update(b"F%d:" % len(t)); h.update(t)
     elif isinstance(v, (bytes, bytearray)):
         h.update(b"Y%d:" % len(v)); h.update(bytes(v))
-    elif isinstance(v, (list, tuple)) and _depth < 8:
-        h.update(b"L%d:" % len(v))
-        for x in v:
-            _feed(h, x, _depth + 1)
-    elif isinstance(v, dict) and _depth < 8:
-        items = sorted(((str(k), x) for k, x in v.items()), key=lambda kv: kv[0])
-        h.update(b"D%d:" % len(items))
-        for k, x in items:
-            _feed(h, k, _depth + 1); _feed(h, x, _depth + 1)
-    else:                                   # unsupported type or nesting too deep: tag by type NAME only (never repr/id)
-        t = type(v).__name__.encode("ascii", "replace")
-        h.update(b"U%d:" % len(t)); h.update(t)
+    elif isinstance(v, (list, tuple, dict)):
+        if _depth >= _MAX_DIGEST_DEPTH:
+            raise DigestValueError("value nested deeper than %d levels" % _MAX_DIGEST_DEPTH)
+        if isinstance(v, dict):
+            if not all(isinstance(k, str) for k in v):
+                raise DigestValueError("dict keys must be str (got %s)" % sorted({type(k).__name__ for k in v if not isinstance(k, str)})[0])
+            h.update(b"D%d:" % len(v))
+            for k in sorted(v):                       # str keys are unique, so the order is total and insertion independent
+                _feed(h, k, _depth + 1); _feed(h, v[k], _depth + 1)
+        else:
+            h.update(b"L%d:" % len(v))
+            for x in v:
+                _feed(h, x, _depth + 1)
+    else:
+        raise DigestValueError("unsupported value type %s" % type(v).__name__)
 
 
 def _canon_digest(c):
     """SHA-256 over the COMPLETE canonical values. Equal digests => identical reconstruction-relevant content."""
     h = hashlib.sha256()
     for k in _CANON_ORDER:
-        _feed(h, c[k])
+        try:
+            _feed(h, c[k])
+        except DigestValueError as exc:
+            raise DigestValueError("canonical field '%s': %s" % (k, exc)) from None
     return h.hexdigest()
 
 
