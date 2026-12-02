@@ -373,7 +373,7 @@ def thread_section_md(result, thread):
     try:
         import thread_reconstruction as _tr
         sid = (result or {}).get("scan_id")
-        if not (isinstance(sid, str) and sid.strip()) or not isinstance(thread, dict):
+        if not _tr.is_valid_scan_id(sid) or not isinstance(thread, dict):
             return []                      # no usable scan id: never fall back to rendering every conversation
         return _tr.thread_md(thread, sid)
     except Exception:

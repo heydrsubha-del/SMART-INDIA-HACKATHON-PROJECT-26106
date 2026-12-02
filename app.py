@@ -13078,7 +13078,7 @@ if active_panel == "AI Threat Analysis":
                         _bi_tail = scan_evidence_md(_bi_result)
                         if _bi_tail:
                             _ai_evidence_refs.append(
-                                f"### Email #{_bi.get('position')} (CSV Row {_bi.get('row')})\n\n" + "\n".join(_bi_tail)
+                                f"### Email #{_bi.get('position')} (CSV Row {_bi.get('row')})\n\n" + "\n".join(_bi_tail) + _batch_conv_ref(_bi_result)
                             )
                     _ai_evidence_refs_md = (
                         "\n\n## Evidence References (per email; never merged across emails)\n\n"

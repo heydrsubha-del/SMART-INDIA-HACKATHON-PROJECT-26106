@@ -743,7 +743,102 @@ class ThreadBatchReports(ScanBase):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8").read()
         self.assertIn("batch_thread_md(", src)
         self.assertNotIn("thread=_batch_thr", src)                           # no per-email thread sections in the batch workflow
-        self.assertEqual(src.count("{_thread_block}"), 3)                    # AI-only, machine-only and combined: one appendix each
+        self.assertEqual(src.count("{_thread_block}"), 3)  # three aggregate downloads, one appendix each (runtime check below)
+
+    def test_malformed_nonempty_scan_id_never_exposes_conversations(self):
+        import thread_reconstruction as TR
+        x = self.mail("x2", "xavier@example.com", day=6, subject="Unrelated X")
+        y = self.mail("y2", "yolanda@example.com", day=7, subject="Unrelated Y")
+        x["scan_id"] = y["scan_id"] = "BAD-ID"
+        thr = TR.reconstruct([x, y])
+        self.assertEqual(report.thread_section_md(x, thr), [])
+        self.assertEqual(report.thread_section_md(y, thr), [])
+        self.assertEqual(TR.conversation_ids(thr, "BAD-ID"), [])
+        self.assertEqual(TR.thread_md(thr, "BAD-ID"), [])
+        self.assertEqual("\n".join(TR.batch_thread_md(thr)).count("### CONV-"), 2)   # the whole-batch view still holds both
+
+    def test_trailing_newline_scan_id_is_not_a_valid_fingerprint(self):
+        import thread_reconstruction as TR
+        sid = ia.scan_id_for(b"newline-case") + "\n"
+        self.assertFalse(TR.is_valid_scan_id(sid))
+        self.assertTrue(TR.is_valid_scan_id(sid[:-1]))
+        p = self.mail("dup", "pat@example.com", day=1, subject="One")
+        q = self.mail("dup", "quinn@example.net", day=2, subject="Two")      # same Message-ID, different sender/subject/date
+        p["scan_id"] = q["scan_id"] = sid
+        thr = TR.reconstruct([p, q])
+        codes = [f["code"] for f in thr["findings"]]
+        self.assertIn("message_id_collision", codes)
+        self.assertNotIn("duplicate_message", codes)                          # never merged on a malformed fingerprint
+        self.assertEqual(len(thr["conversations"]), 2)
+        self.assertEqual(sum(c["size"] for c in thr["conversations"]), 2)
+        self.assertEqual(TR.conversation_ids(thr, sid), [])
+        self.assertEqual(report.thread_section_md(p, thr), [])
+
+    def test_valid_scan_ids_select_the_correct_complete_conversation(self):
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        b1, b2 = self.conv_b()
+        thr = TR.reconstruct([b1, a2, b2, a1, a3])
+        ids_a = {tuple(TR.conversation_ids(thr, r["scan_id"])) for r in (a1, a2, a3)}
+        ids_b = {tuple(TR.conversation_ids(thr, r["scan_id"])) for r in (b1, b2)}
+        self.assertEqual(len(ids_a), 1)
+        self.assertEqual(len(ids_b), 1)
+        self.assertNotEqual(ids_a, ids_b)
+        self.assertEqual(len(next(iter(ids_a))), 1)
+        sec = "\n".join(report.thread_section_md(a3, thr))
+        for r in (a1, a2, a3):
+            self.assertIn(r["scan_id"], sec)
+        for r in (b1, b2):
+            self.assertNotIn(r["scan_id"], sec)
+
+    def test_batch_downloads_built_at_runtime_have_one_appendix_and_correct_pointers(self):
+        import ast
+        import hashlib
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        b1, b2 = self.conv_b()
+        results = [a1, b1, a2, b2, a3]
+        items = [{"position": i + 1, "row": i + 2, "result": r, "_raw": None} for i, r in enumerate(results)]
+        thr = TR.reconstruct(results)
+        cid = {r["scan_id"]: TR.conversation_ids(thr, r["scan_id"])[0] for r in results}
+        self.assertEqual(len(set(cid.values())), 2)
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8").read()
+        stmts = None
+        for node in ast.walk(ast.parse(src)):
+            body = getattr(node, "body", None)
+            if not isinstance(body, list):
+                continue
+            named = [(i, tg.id) for i, s_ in enumerate(body) if isinstance(s_, ast.Assign) for tg in s_.targets if isinstance(tg, ast.Name)]
+            first = [i for i, n in named if n == "_batch_items_for_dl"]
+            last = [i for i, n in named if n == "combined_batch_md"]
+            if first and last and first[0] < last[0]:
+                stmts = body[first[0]:last[0] + 1]
+                break
+        self.assertIsNotNone(stmts)
+        ns = {"st": types.SimpleNamespace(session_state={"qwen_batch_items": items}), "thread_reconstruction": TR,
+              "build_report": report.build_report, "scan_evidence_md": report.scan_evidence_md, "hashlib": hashlib,
+              "redact_md": lambda text, res: text, "_origin_intel_markdown": lambda *a, **k: "",
+              "_domain_intel_markdown": lambda *a, **k: "", "cleaned_summary": "AI SUMMARY", "saved_batch": {"count": len(items)}}
+        exec(compile(ast.Module(body=stmts, type_ignores=[]), "app.py::batch", "exec"), ns)
+        downloads = {"ai-only": ns["ai_only_batch_md"], "machine-only": ns["machine_only_batch_md"], "combined": ns["combined_batch_md"]}
+        for label, md in downloads.items():
+            with self.subTest(download=label):
+                self.assertEqual(md.count("### CONV-"), 2)                       # each conversation exactly once
+                self.assertEqual(md.count("## Email Thread Reconstruction"), 1)  # a single whole-batch appendix
+                for r in results:
+                    self.assertIn(r["scan_id"], md)
+                for it in items:
+                    hdr = "### Email #%d (CSV Row %d)" % (it["position"], it["row"])
+                    self.assertIn(hdr, md)
+                    start = md.index(hdr)
+                    nxt = md.find("### Email #", start + len(hdr))
+                    block = md[start:(nxt if nxt != -1 else len(md))]
+                    mine = cid[it["result"]["scan_id"]]
+                    self.assertIn("_Email thread: %s (" % mine, block)           # pointer to the correct conversation id
+                    for other in set(cid.values()) - {mine}:
+                        self.assertNotIn("_Email thread: %s (" % other, block)
+        self.assertEqual(downloads["ai-only"].count("## 9. Evidence register (scanner)"), len(items))      # registers stay per email
+        self.assertEqual(downloads["machine-only"].count("## 9. Evidence register (scanner)"), len(items))
 
 
 class PanelEvidence(unittest.TestCase):

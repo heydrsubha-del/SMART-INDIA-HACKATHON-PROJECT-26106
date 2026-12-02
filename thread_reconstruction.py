@@ -29,11 +29,11 @@ LONG_GAP_S = 86400                # Date header vs first-hop Received disagreeme
 _ID_RE = re.compile(r"<\s*([^<>\s@]{1,200})@([^<>\s@]{1,255})\s*>")
 _PREFIX_RE = re.compile(r"^\s*((re|fw|fwd|aw|sv|vs|antw|tr|rv)\s*(\[\d+\])?\s*:\s*)+", re.I)
 _ADDR_RE = re.compile(r"[\w.+'-]+@[\w.-]+")
-ENGINE_VERSION = "8.8"
+ENGINE_VERSION = "8.9"
 # Verified against investigation_agent.scan_id_for(): "SC-" + the FIRST 32 hex chars (128 bits) of the SHA-256 of the original bytes, or ""
 # when no bytes were available. It is a TRUNCATED digest, never described as a full SHA-256. analyzer.py stores "" on failure; nothing else
 # (no random, name-based or timestamp fallback) produces a scan id. Anything not matching this exact shape is treated as "no fingerprint".
-_SCANID_RE = re.compile(r"^SC-[0-9a-f]{32}$")
+_SCANID_RE = re.compile(r"SC-[0-9a-f]{32}")      # always used with fullmatch(): "$" would also accept a trailing newline
 CATS = ("confirmed_structural", "suspicious", "normal_client_behaviour", "insufficient_evidence")
 
 
@@ -111,6 +111,11 @@ def _hdr_all(parsed, key):
 
 MAX_ID_VALUES = 50                # Message-ID header occurrences consumed per message
 MAX_REGISTER_ENTRIES = 300        # Evidence Register entries consumed per message
+
+
+def is_valid_scan_id(x):
+    """True only for an EXACT scan id (str, "SC-" + 32 lowercase hex, nothing before or after - no trailing newline or whitespace)."""
+    return isinstance(x, str) and _SCANID_RE.fullmatch(x) is not None
 
 
 def _sv(field, v):
@@ -296,7 +301,7 @@ def _node(c, digest):
     reg = [(i, ref.casefold()) for i, ref in c["register"]]
     return {
         "scan_id": c["scan_id"], "digest": digest,
-        "ident": c["scan_id"] if _SCANID_RE.match(c["scan_id"]) else None,
+        "ident": c["scan_id"] if is_valid_scan_id(c["scan_id"]) else None,
         "name": c["name"] or "message-" + digest[:8],          # fallback derives from content, never from input position
         "msg_id": mids[0] if mids else None, "all_ids": mids, "msg_id_raw": [_ws(m) for m in mids_raw[:5]],
         "in_reply_to": extract_ids(irt_raw), "references": extract_ids(ref_raw),
@@ -741,9 +746,10 @@ def thread_md(thr, scan_id=None, limit=40):
     try:
         if not isinstance(thr, dict) or not thr.get("conversations"):
             return []
-        # scan_id None = explicit whole-batch view (every conversation). A given-but-empty scan id means the caller has no usable id
-        # for ONE message: it must never fall back to "everything", and "" must not match messages that merely lack a scan id.
-        if scan_id is not None and not (isinstance(scan_id, str) and scan_id.strip()):
+        # scan_id None = explicit whole-batch view (every conversation). Any given scan id that is not an exact valid one (empty, malformed,
+        # trailing newline ...) means the caller has no usable id for ONE message: never "everything", never a match on messages that merely
+        # carry a malformed id.
+        if scan_id is not None and not is_valid_scan_id(scan_id):
             return []
         convs = [c for c in thr["conversations"] if scan_id is None or any(m.get("scan_id") == scan_id for m in c["messages"].values())]
         if not convs:
@@ -793,7 +799,7 @@ def batch_thread_md(thr):
 def conversation_ids(thr, scan_id):
     """Explicit conversation ids containing the message with this scan id ([] for a missing/empty id: no guessing)."""
     try:
-        if not (isinstance(scan_id, str) and scan_id.strip()) or not isinstance(thr, dict):
+        if not is_valid_scan_id(scan_id) or not isinstance(thr, dict):
             return []
         return [c["id"] for c in thr.get("conversations", []) if any(m.get("scan_id") == scan_id for m in c["messages"].values())]
     except Exception:
