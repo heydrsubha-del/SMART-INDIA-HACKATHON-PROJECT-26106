@@ -593,7 +593,7 @@ class ReportEvidence(ScanBase):
         batch_items = [{"position": 1, "row": 2, "result": a}, {"position": 2, "row": 3, "result": b}]
         ns = {"scan_evidence_md": report.scan_evidence_md, "_batch_items_for_dl": batch_items,
               "cleaned_summary": "campaign summary text", "saved_batch": {"count": 2}, "_batch_machine_body": "machine body",
-              "_batch_conv_ref": lambda _res: ""}
+              "_batch_conv_ref": lambda _res: "", "_thread_block": ""}
         for needle, kinds in (("_ai_evidence_refs = []", (ast.Assign,)), ("_bi_tail = scan_evidence_md(_bi_result)", (ast.For,)),
                               ("_ai_evidence_refs_md = (", (ast.Assign,)), ("ai_only_batch_md = (", (ast.Assign,)),
                               ("combined_batch_md = (", (ast.Assign,))):
