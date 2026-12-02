@@ -797,7 +797,9 @@ def batch_thread_md(thr):
 
 
 def conversation_ids(thr, scan_id):
-    """Explicit conversation ids containing the message with this scan id ([] for a missing/empty id: no guessing)."""
+    """Explicit conversation ids containing the message with this scan id. Returns [] for a missing, empty or MALFORMED scan id
+    (anything that is not an exact valid id, e.g. "BAD-ID", wrong length/case, or a valid id followed by a newline or whitespace):
+    no guessing, no partial match."""
     try:
         if not is_valid_scan_id(scan_id) or not isinstance(thr, dict):
             return []
