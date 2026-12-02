@@ -642,8 +642,9 @@ class ReportEvidence(ScanBase):
             return min(nodes, key=lambda n: n.end_lineno - n.lineno)
         res = self.synthetic()
         ns = {"scan_evidence_md": report.scan_evidence_md, "sel_res": res, "machine_md": "# MACHINE", "ai_md": "# AI",
-              "ai_markdown_body": "stub ai text"}
-        for needle, kinds in (("ai_md_core = ai_md", (ast.Assign,)), ("_evidence_tail = scan_evidence_md(sel_res)", (ast.Assign,)), ("machine_md + \"\\n\" + ", (ast.If,)),
+              "ai_markdown_body": "stub ai text",
+              "st": __import__("types").SimpleNamespace(session_state={})}
+        for needle, kinds in (("ai_md_core = ai_md", (ast.Assign,)), ("_evidence_tail = scan_evidence_md(", (ast.Assign,)), ("machine_md + \"\\n\" + ", (ast.If,)),
                               ("combined_md = machine_md", (ast.Assign,))):
             exec(compile(ast.get_source_segment(src, smallest(needle, kinds)), "app.py::dossier", "exec"), ns)
         self.assertIn("## 9. Evidence register (scanner)", ns["machine_md"])
@@ -653,7 +654,7 @@ class ReportEvidence(ScanBase):
         self.assertIn("## Evidence References (scanner register for this email)", ns["ai_md"])
         self.assertTrue(ns["combined_md"].endswith(ns["ai_md_core"]))
         self.assertEqual(ns["combined_md"].count("## 9. Evidence register (scanner)"), 1)   # register appears once in the combined report
-        self.assertIn("scan_evidence_md(result)", src[src.index("def _classification"):][:9000])
+        self.assertRegex(src[src.index("def _classification"):][:9000], r"scan_evidence_md\(result\b")
 
 
 class PanelEvidence(unittest.TestCase):

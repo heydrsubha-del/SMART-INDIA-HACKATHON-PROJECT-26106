@@ -1798,6 +1798,7 @@ class RecordingStreamlit:
     """Minimal stand-in for `streamlit`: records every call; columns() returns real-length lists."""
     def __init__(self):
         self.calls = []
+        self.session_state = {}   # stand-in for st.session_state (read via .get() by the Phase 8 report hook)
 
     def __getattr__(self, name):
         if name == "columns":

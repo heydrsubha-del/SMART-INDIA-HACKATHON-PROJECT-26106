@@ -414,7 +414,7 @@ def scan_evidence_md(result, thread=None):
     return core + thread_section_md(result, thread)
 
 
-def build_report(result, raw=None, analyst="SIH26106 automated triage"):
+def build_report(result, raw=None, analyst="SIH26106 automated triage", thread=None):
     """Render one analysis result as a Markdown forensic report."""
     parsed = result["parsed"]
     headers = result["headers"]
@@ -756,7 +756,7 @@ def build_report(result, raw=None, analyst="SIH26106 automated triage"):
     add("")
     add("---")
     add("")
-    for _ln in scan_evidence_md(result):        # section 9; absent for results from before the register existed
+    for _ln in scan_evidence_md(result, thread=thread):        # section 9 (+ Phase 8 thread section of THIS scan); absent for results from before the register existed
         add(_ln)
     add("")
     add("---")

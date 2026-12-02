@@ -13024,6 +13024,14 @@ if active_panel == "AI Threat Analysis":
                     # machine section for every email in this batch here too
                     # -- no separate module trip required.
                     _batch_items_for_dl = st.session_state.get("qwen_batch_items") or []
+                    # Phase 8: reconstruct threads from THIS batch only (never the wider session) so each per-email report shows only its own
+                    # conversation (scan-id filtered inside report.thread_section_md). Any failure simply omits the thread section.
+                    _batch_valid = [_b.get("result") for _b in _batch_items_for_dl
+                                    if isinstance(_b, dict) and isinstance(_b.get("result"), dict) and "error" not in _b["result"]]
+                    try:
+                        _batch_thr = thread_reconstruction.reconstruct(_batch_valid)
+                    except Exception:
+                        _batch_thr = None
                     _batch_machine_sections = []
                     for _bi in _batch_items_for_dl:
                         _bi_result = _bi.get("result")
@@ -13037,7 +13045,7 @@ if active_panel == "AI Threat Analysis":
                         try:
                             _batch_machine_sections.append(
                                 f"{_bi_header}\n\n"
-                                + build_report(_bi_result, _bi.get("_raw"), analyst="ALGORITHMISTIC automated triage")
+                                + build_report(_bi_result, _bi.get("_raw"), analyst="ALGORITHMISTIC automated triage", thread=_batch_thr)
                                 + "\n\n## Origin Intelligence Assessment\n\n"
                                 + _origin_intel_markdown(_bi_result, _bi.get("_raw"),
                                                          hashlib.sha256(_bi["_raw"]).hexdigest() if _bi.get("_raw") else None)
@@ -13061,7 +13069,7 @@ if active_panel == "AI Threat Analysis":
                         _bi_result = _bi.get("result")
                         if not _bi_result or "error" in _bi_result:
                             continue
-                        _bi_tail = scan_evidence_md(_bi_result)
+                        _bi_tail = scan_evidence_md(_bi_result, thread=_batch_thr)
                         if _bi_tail:
                             _ai_evidence_refs.append(
                                 f"### Email #{_bi.get('position')} (CSV Row {_bi.get('row')})\n\n" + "\n".join(_bi_tail)
