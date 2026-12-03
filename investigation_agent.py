@@ -1409,10 +1409,53 @@ def build_scan_evidence(result):
             if d:
                 ev("header", "email_parser", "untrusted_claim", text % d, "ok", ref, meta={"claim": claim, "domain": d})
 
+    def s_qr():
+        """Phase 8.2: QR-code evidence. Emits NOTHING when the message had no image to examine, so existing registers keep their
+        ids; placed before campaign intelligence, which must stay last. Records host/domain and counts only (no URL path or query,
+        no decoded text); the full decoded content stays in result["qr_phishing"] for the report. Decoded content is untrusted."""
+        q = r.get("qr_phishing")
+        if not isinstance(q, dict) or q.get("status") in (None, "not_applicable"):
+            return
+        st = q.get("status")
+        n_img = q.get("sources_examined") if isinstance(q.get("sources_examined"), int) else 0
+        if st in ("unavailable", "failed"):
+            i = ev("QR", "qr_phishing", "direct_machine", "%d image(s) present but QR decoding was %s%s" % (
+                n_img, st, " (%s)" % clean(q.get("error"), 40) if q.get("error") else ""), st, "result.qr_phishing",
+                meta={"images": n_img, "decoder_available": bool((q.get("decoder") or {}).get("available"))})
+            fi("Images in this message could not be checked for QR codes; the absence of a QR finding is not a clean result", "uncertain", [i])
+            return
+        finds = [f for f in (q.get("findings") or []) if isinstance(f, dict)]
+        skipped = q.get("images_skipped") if isinstance(q.get("images_skipped"), list) else []
+        undec = q.get("undecodable_regions") if isinstance(q.get("undecodable_regions"), int) else 0
+        i = ev("QR", "qr_phishing", "direct_machine", "%d image(s) examined, %d QR code(s) decoded, %d QR-like region(s) not decodable, %d image(s) skipped" % (
+            n_img, len(finds), undec, len(skipped)), "partial" if st == "partial" else "ok", "result.qr_phishing",
+            meta={"images": n_img, "qr_codes": len(finds), "undecodable": undec, "skipped": len(skipped)})
+        if st == "partial" or skipped:
+            fi("QR examination was incomplete (%d image(s) skipped or a limit was reached); the absence of a QR finding is not a clean result" % len(skipped),
+               "uncertain", [i])
+        if undec:
+            fi("%d QR-like pattern(s) could not be decoded (damaged or obscured); their destination is unknown" % undec, "uncertain", [i])
+        for n, f in enumerate(finds[:8]):
+            d = f.get("derived") if isinstance(f.get("derived"), dict) else {}
+            inf = f.get("inferred") if isinstance(f.get("inferred"), dict) else {}
+            o = f.get("observed") if isinstance(f.get("observed"), dict) else {}
+            sev = clean(inf.get("severity"), 10)
+            host = clean(d.get("host") or "", 80)
+            labels = [clean(x.get("label"), 80) for x in (d.get("indicators") or []) if isinstance(x, dict) and x.get("weight")][:3]
+            j = ev("QR", "qr_phishing", "direct_machine", "QR code in %s (%s) decodes to %s%s; assessment %s, severity %s%s" % (
+                clean(f.get("source_filename"), 60), clean(f.get("extraction_source"), 20), clean(o.get("payload_kind"), 20),
+                " with host %s" % host if host else "", clean(inf.get("assessment"), 24), sev, "; indicators: " + "; ".join(labels) if labels else ""),
+                "ok", "result.qr_phishing.findings[%d]" % n, confidence=clean(inf.get("confidence"), 6),
+                meta={"qr_evidence_id": clean(f.get("evidence_id"), 10), "host": host, "domain": clean(d.get("domain") or "", 80), "severity": sev,
+                      "payload_kind": clean(o.get("payload_kind"), 20)})
+            if sev in ("high", "medium"):
+                fi("QR code %s was flagged by the URL/QR heuristics (%s); this is an indicator, not a verdict" % (
+                    clean(f.get("evidence_id"), 10), clean(inf.get("assessment"), 24)), "suspicious", [j], severity=sev)
+
     for name, fn in (("ML", s_ml), ("authentication", s_auth), ("sender identity", s_identity), ("header anomalies", s_anomalies),
                      ("extortion", s_extortion), ("URLs and indicators", s_urls), ("geolocation", s_geo),
                      ("origin intelligence", s_origin_intel), ("community intelligence", s_community), ("risk inputs", s_inputs),
-                     ("campaign fingerprint", s_campaign_dna), ("identity claims", s_identity_claims),
+                     ("campaign fingerprint", s_campaign_dna), ("identity claims", s_identity_claims), ("QR phishing", s_qr),
                      ("campaign intelligence", s_campaign_intel)):
         section(name, fn)
     return reg, fnd

@@ -130,6 +130,54 @@ def campaign_intel_md(result):
         return []
 
 
+def qr_phishing_md(result):
+    """Markdown for result["qr_phishing"] (Phase 8.2): [] when absent or when the message had no image to examine. NEVER raises.
+    Read-only. Observed evidence, derived indicators and the inferred conclusion are shown separately; URLs are shown with query
+    values and long tokens hidden (the full decoded value stays in the stored result). Decoded content is untrusted text and is
+    shown as inert code, never as a link."""
+    try:
+        q = result.get("qr_phishing") if isinstance(result, dict) else None
+        if not isinstance(q, dict) or q.get("status") in (None, "not_applicable"):
+            return []
+        st = q.get("status")
+        out = ["### QR phishing detection (Phase 8.2)", "",
+               "_Status: **%s**. %s image(s) examined, %s QR code(s) decoded, %s QR-like region(s) not decodable. Decoded values are untrusted, were never opened or fetched, "
+               "and do not change the score except through the URL indicators shown below._" % (
+                   md_cell(st), md_cell(q.get("sources_examined", 0)), md_cell(q.get("qr_codes", 0)), md_cell(q.get("undecodable_regions", 0))), ""]
+        if st in ("unavailable", "failed"):
+            out += ["> **QR check not performed.** %s This is a gap, not a clean result." % md_cell(" ".join(map(str, (q.get("limitations") or [])[-1:]))), ""]
+        finds = [f for f in (q.get("findings") or []) if isinstance(f, dict)]
+        for f in finds[:25]:
+            o, d, i = (f.get(k) if isinstance(f.get(k), dict) else {} for k in ("observed", "derived", "inferred"))
+            shown = redact_url(o.get("decoded_content", ""))
+            out += ["**%s** - `%s` via %s (confidence %s, severity %s)" % (md_cell(f.get("evidence_id")), md_cell(f.get("source_filename")),
+                                                                         md_cell(f.get("extraction_source")), md_cell(f.get("confidence")), md_cell(f.get("severity"))), "",
+                    "- _Observed:_ decoded %s (%s characters%s) by %s; content `%s`" % (
+                        md_cell(o.get("payload_kind")), md_cell(o.get("decoded_length")), ", truncated" if o.get("truncated") else "",
+                        md_cell(o.get("decoder")), md_cell(shown[:300]).replace("`", "'")),
+                    "- _Derived:_ host `%s`, domain `%s`; %s" % (md_cell(d.get("host") or "-"), md_cell(d.get("domain") or "-"),
+                                                               ("indicators: " + "; ".join(md_cell(x.get("label")) for x in (d.get("indicators") or [])[:6]
+                                                                                           if isinstance(x, dict) and x.get("weight")))
+                                                               if any(isinstance(x, dict) and x.get("weight") for x in (d.get("indicators") or [])) else "no indicators"),
+                    "- _IOC matches:_ " + (", ".join("%s %s (reputation %s, %s)%s" % (md_cell(m.get("type")), md_cell(m.get("indicator")), md_cell(m.get("reputation")),
+                                                                                         md_cell(m.get("category")), " **match**" if m.get("malicious_match") else " (seen before, not a threat match)")
+                                                    for m in (f.get("ioc_matches") or [])[:4] if isinstance(m, dict)) or "none"),
+                    "- _Inferred:_ %s. %s" % (md_cell(i.get("conclusion")), md_cell(f.get("explanation"))), ""]
+        if len(finds) > 25:
+            out += ["_Showing 25 of %d decoded QR codes._" % len(finds), ""]
+        for ei in [x for x in (q.get("email_indicators") or []) if isinstance(x, dict)][:6]:
+            out.append("- _Message-level (%s):_ %s - basis: %s" % (md_cell(ei.get("origin")), md_cell(ei.get("label")), md_cell(ei.get("basis"))))
+        ra = q.get("redirect_analysis") if isinstance(q.get("redirect_analysis"), dict) else {}
+        out += ["- _Redirect inspection:_ %s (%s)" % ("performed" if ra.get("enabled") else "not performed", md_cell(ra.get("reason")))]
+        for sk in [x for x in (q.get("images_skipped") or []) if isinstance(x, dict)][:8]:
+            out.append("- _Image not examined:_ `%s` (%s)" % (md_cell(sk.get("name")), md_cell(sk.get("reason"))))
+        out += ["", "**Limitations:** " + " ".join(md_cell(s) for s in (q.get("limitations") or [])[:6]),
+                "_Analysed %s by qr_phishing %s._" % (md_cell(q.get("analyzed_utc")), md_cell(q.get("version"))), ""]
+        return out
+    except Exception:
+        return []
+
+
 def entity_graph_md(result):
     """Markdown for the precomputed result["entity_graph"]. NEVER raises. Read-only: no database access. A result with no
     "entity_graph" key at all (older scans) yields nothing; a present-but-failed/incomplete graph states WHY, so it can never
@@ -402,7 +450,7 @@ def _scan_evidence_core(result):
         out += ["### Machine findings", ""] + (ia.findings_table_md(fnd, reg) if fnd else ["_No structured machine findings were recorded._"])
         out += ["", "### Evidence", ""] + (ia.evidence_table_md(reg) if reg else ["_No evidence was recorded for this scan._"])
         out += ["", ia.EVIDENCE_LEGEND, ""] + availability_md(reg)
-        return out + campaign_intel_md(result) + entity_graph_md(result)
+        return out + campaign_intel_md(result) + entity_graph_md(result) + qr_phishing_md(result)
     except Exception as exc:
         return head + ["> **Evidence register could not be rendered** (%s). It is unverified; scores and verdicts are unaffected." % type(exc).__name__, ""]
 

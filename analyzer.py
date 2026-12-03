@@ -22,6 +22,7 @@ import extortion_detection
 import geolocate
 import header_analysis
 import ioc_extract
+import qr_phishing                              # Phase 8.2: QR phishing detection (optional decoders; fail-soft)
 import community_intel
 import risk
 
@@ -53,6 +54,14 @@ def analyze_email(raw, name="uploaded", pipe=None):
     ml_prob, ml_label, top_terms = predict(pipe, parsed["full_text"])
     headers = header_analysis.analyze(parsed)
     iocs = ioc_extract.extract(parsed)
+    # Phase 8.2: QR codes in images/attachments. Decoded web URLs are merged into iocs["urls"] (source "qr code") so threat memory,
+    # URL scoring, Attack DNA, Entity Graph, Retro-Hunt and the agent use them through their existing interfaces. Fail-soft: a QR
+    # problem is recorded in result["qr_phishing"] and never stops the scan; with no images the call changes nothing.
+    try:
+        qr_result = qr_phishing.analyze(raw=raw, parsed=parsed, iocs=iocs)
+        qr_phishing.merge_into_iocs(iocs, qr_result)
+    except Exception:
+        qr_result = None
     # A detector fault or malformed output is an explicit ERROR result (-> manual review), never a clean one.
     try:
         extortion = extortion_detection.analyze(parsed.get("full_text", ""))
@@ -216,6 +225,8 @@ def analyze_email(raw, name="uploaded", pipe=None):
     }
     if community is not None:               # key exists only when the feature is enabled
         result["community_intel"] = community
+    if qr_result is not None:
+        result["qr_phishing"] = qr_result
     # Phase 1: additive, traceable evidence. Never alters a score or verdict and never breaks the scan.
     try:
         result["scan_id"] = investigation_agent.scan_id_for(raw)
