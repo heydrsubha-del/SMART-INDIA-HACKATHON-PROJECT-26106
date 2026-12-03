@@ -43,6 +43,9 @@ def _tree_lines(thr, conv):
     for k in conv["sequence"]:
         if k not in seen:
             walk(k, 0, "")
+    hidden = len(conv["sequence"]) - len([k for k in seen if k in order])
+    if hidden > 0:
+        out.append("... %d more message(s) of this conversation are not shown in the tree (display limit); see the table below." % hidden)
     return out
 
 
@@ -65,8 +68,17 @@ def render(st, thr, key, table, draw_graph=None):
         table(pd.DataFrame([{"Conversation": x["id"], "Subject": x["subject"][:70] or "(none)", "Messages": x["size"], "Duplicates": x["duplicates"],
                              "Root": x["root"] or "not uploaded", "Orphans": len(x["orphans"]), "Ambiguous parents": len(x.get("ambiguous_parents", [])), "Branches": x["branches"],
                              "Participants": len(x["participants"])} for x in convs[:100]]))
+        if len(convs) > 100:
+            st.caption("Showing the first 100 of %d conversations." % len(convs))
         if thr.get("findings_truncated"):
-            st.warning("Finding list truncated at %d entries." % tr.MAX_FINDINGS)
+            st.warning("Finding list truncated at %d entries; %d further finding(s) were not recorded." % (tr.MAX_FINDINGS, thr.get("findings_dropped", 0)))
+        if thr.get("missing_listing_truncated"):
+            st.warning("Missing-parent listing limited to %d ids; relationships to further missing parents are still recorded as edges." % tr.MAX_MISSING_NODES)
+        if c.get("headers_shortened"):
+            kept = c.get("headers_shortened_findings", 0)
+            st.warning("%d In-Reply-To/References header(s) were examined only in part (first and last identifiers)%s." % (
+                c["headers_shortened"], "" if kept >= c["headers_shortened"] else
+                "; a separate finding is listed for %d of them, the others could not be retained because the findings limit was reached" % kept))
         st.caption(" ".join(thr.get("limitations", [])[:2]))
         return
     labels = {x["id"]: "%s \u00b7 %s \u00b7 %d msg" % (x["id"], (x["subject"] or "(no subject)")[:40], x["size"]) for x in convs}
@@ -84,8 +96,11 @@ def render(st, thr, key, table, draw_graph=None):
                              "Date state": conv["messages"][k].get("dt_flag"), "Parent": (par[k]["target"] or "unavailable") if k in par else "root",
                              "Relationship": par[k]["type"].replace("_", " ") if k in par else "-"}
                             for i, k in enumerate(conv["sequence"][:200], 1)]))
+        if len(conv["sequence"]) > 200:
+            st.caption("Showing the first 200 of %d messages." % len(conv["sequence"]))
         st.caption("Ordered by the Date header (UTC), never by upload or database order. Participants: " +
-                   (", ".join(p["address"] for p in conv["participants"][:15]) or "n/a"))
+                   (", ".join(p["address"] for p in conv["participants"][:15]) or "n/a") +
+                   (" (+%d more not listed)" % (len(conv["participants"]) - 15) if len(conv["participants"]) > 15 else ""))
     elif view == "Manipulation analysis":
         fs = thr.get("findings") or []
         pick = st.multiselect("Show", [_CAT[k] for k in tr.CATS], default=[_CAT["confirmed_structural"], _CAT["suspicious"]], key=key + "_cat")
@@ -96,13 +111,21 @@ def render(st, thr, key, table, draw_graph=None):
             table(pd.DataFrame([{"Finding": f["id"], "Type": f["code"].replace("_", " "), "Category": _CAT[f["category"]], "Severity": f["severity"],
                                  "Conversation": f.get("conversation") or "-", "Messages": ", ".join(f["messages"]), "Header": f["header"],
                                  "Confidence": "%.2f" % f["confidence"], "Evidence": ", ".join(f["evidence"]), "Why": f["explanation"]} for f in shown]))
+        matching = len([f for f in fs if _CAT[f["category"]] in pick])
+        if matching > len(shown):
+            st.caption("Showing the first %d of %d matching findings." % (len(shown), matching))
         st.caption("Suspicious means worth review, not malicious. Findings never alter any scan score or verdict.")
     elif view == "Evidence":
-        table(pd.DataFrame([{"Evidence": x["id"], "Message": x["message"], "Scan": x["name"], "Header": x["header"], "Register ids": ", ".join(x.get("register_ids") or []) or "-", "Original value": x["value"]}
+        table(pd.DataFrame([{"Evidence": x["id"], "Message": x["message"], "Scan": x["name"], "Header": x["header"], "Register ids": ", ".join(x.get("register_ids") or []) or "-", "Header value": x["value"],
+                            "Complete": "yes" if x.get("value_is_complete", True) else "excerpt (original %d chars)" % x.get("original_length", 0)}
                             for x in (thr.get("evidence") or [])[:500]]))
+        if len(thr.get("evidence") or []) > 500:
+            st.caption("Showing the first 500 of %d evidence items." % len(thr["evidence"]))
         edges = thr.get("edges") or []
         if edges:
             st.caption("Relationships (observed from headers)")
+            if len(edges) > 500:
+                st.caption("Showing the first 500 of %d relationships." % len(edges))
             table(pd.DataFrame([{"Type": e["type"].replace("_", " "), "Child": e["source"], "Parent": e["target"] or "unavailable: %s" % e["target_id"],
                                  "Header": e["header"], "Evidence": ", ".join(e["evidence"]), "Confidence": "%.2f" % e["confidence"],
                                  "Provenance": e["provenance"], "Observed": e["observed_at"]} for e in edges[:500]]))

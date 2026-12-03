@@ -841,6 +841,218 @@ class ThreadBatchReports(ScanBase):
         self.assertEqual(downloads["ai-only"].count("## 9. Evidence register (scanner)"), len(items))      # registers stay per email
         self.assertEqual(downloads["machine-only"].count("## 9. Evidence register (scanner)"), len(items))
 
+    def test_cycle_members_stay_in_one_conversation_with_conflicting_edges(self):
+        import thread_reconstruction as TR
+        c1 = self.mail("cy1", "alice@example.com", irt="cy2", day=1)
+        c2 = self.mail("cy2", "bob@example.net", irt="cy1", day=2)
+        thr = TR.reconstruct([c1, c2])
+        self.assertEqual(len(thr["conversations"]), 1)
+        self.assertIn("reply_cycle", [f["code"] for f in thr["findings"]])
+        self.assertEqual(sorted(e["type"] for e in thr["edges"]), ["conflicting_relationship", "conflicting_relationship"])
+
+    def test_long_references_chain_uses_the_last_entry_as_parent(self):
+        import thread_reconstruction as TR
+        refs = ["r%d" % i for i in range(60)]
+        tail = self.mail("tail1", "alice@example.com", refs=refs, day=3)
+        thr = TR.reconstruct([tail])
+        self.assertEqual([m["id"] for m in thr["missing_messages"]], ["r59@example.com"])
+
+    def test_identical_files_without_message_id_are_one_message(self):
+        import thread_reconstruction as TR
+        raw = (b"From: nm@example.com\r\nTo: v@example.com\r\nSubject: No id\r\n"
+               b"Date: Mon, 08 Jan 2024 10:00:00 +0000\r\n\r\nbody without any message id")
+        r1 = analyzer.analyze_email(raw, "n1.eml")
+        r2 = analyzer.analyze_email(raw, "n2.eml")
+        self.assertEqual(r1["scan_id"], r2["scan_id"])
+        thr = TR.reconstruct([r1, r2])
+        self.assertEqual(len(thr["conversations"]), 1)
+        self.assertEqual((thr["conversations"][0]["size"], thr["conversations"][0]["duplicates"]), (1, 1))
+        self.assertEqual(TR.conversation_ids(thr, r1["scan_id"]), ["CONV-1"])
+
+    def raw_refs(self, mid, refs_value, frm="kid@example.com", day=10):
+        lines = ["From: %s" % frm, "To: v@example.com", "Subject: Long chain", "Date: Mon, %02d Jan 2024 10:00:00 +0000" % day,
+                 "Message-ID: <%s@example.com>" % mid, "References: " + refs_value]
+        return analyzer.analyze_email(("\r\n".join(lines) + "\r\n\r\nbody %s" % mid).encode(), mid + ".eml")
+
+    def test_no_identifier_is_assembled_across_the_truncation_boundary(self):
+        import re
+        import thread_reconstruction as TR
+        fake_frag = "<fake1@example.com"                       # the closing ">" sits at the start of the retained tail
+        a = "<root@example.com> "
+        a += "x" * (2000 - len(a) - len(fake_frag)) + fake_frag
+        parent = "<parent1@example.com>"
+        b = ">" + "y" * (18000 - 1 - len(parent)) + parent
+        self.assertEqual((len(a), len(b)), (2000, 18000))
+        real = self.mail("fake1", "real@example.com", day=1)   # a REAL message carrying Message-ID fake1@example.com
+        kid = self.raw_refs("kid1", a + "m" * 5000 + b)
+        thr = TR.reconstruct([real, kid])
+        self.assertTrue(all(e["target_id"] != "fake1@example.com" for e in thr["edges"]))     # no synthetic relationship
+        self.assertEqual([m["id"] for m in thr["missing_messages"]], ["parent1@example.com"])
+        for item in thr["evidence"]:
+            self.assertIsNone(re.search(r"<\s*fake1@example\.com\s*>", item["value"]))
+        refs_ev = [i for i in thr["evidence"] if i["header"] == "References" and i["name"] == "kid1.eml"]
+        self.assertTrue(refs_ev)
+        self.assertTrue(all(not i["value_is_complete"] and i["original_length"] == 25000 and "<parent1@example.com>" in i["value"] for i in refs_ev))
+
+    def test_identifier_only_in_the_omitted_middle_is_not_called_malformed(self):
+        import thread_reconstruction as TR
+        kid = self.raw_refs("kid2", "q" * 5000 + " <mid1@example.com> " + "z" * 25000)
+        thr = TR.reconstruct([kid])
+        codes = [f["code"] for f in thr["findings"]]
+        self.assertNotIn("malformed_threading_header", codes)
+        self.assertIn("header_partly_unexamined", codes)
+        self.assertIn("header_ids_shortened", codes)              # the truncation warning is preserved
+        f = next(f for f in thr["findings"] if f["code"] == "header_partly_unexamined")
+        self.assertEqual(f["category"], "insufficient_evidence")
+        ev = {e["id"]: e for e in thr["evidence"]}
+        self.assertTrue(f["evidence"])
+        self.assertTrue(all(ev[i]["header"] == "References" and not ev[i]["value_is_complete"] for i in f["evidence"]))
+
+    def test_shortened_header_count_survives_the_findings_cap(self):
+        import thread_reconstruction as TR
+        import thread_ui
+        refs = ["c%d" % i for i in range(60)]
+        m1 = self.mail("cap1", "alice@example.com", refs=refs, day=1)
+        m2 = self.mail("cap2", "bob@example.net", refs=refs, day=2)
+        with mock.patch.object(TR, "MAX_FINDINGS", 1):
+            thr = TR.reconstruct([m1, m2])
+            md = "\n".join(TR.thread_md(thr))
+        self.assertEqual(len(thr["findings"]), 1)
+        self.assertTrue(thr["findings_truncated"])
+        self.assertGreaterEqual(thr["findings_dropped"], 1)
+        self.assertEqual(thr["counts"]["headers_shortened"], 2)                      # counted independently of the capped findings
+        self.assertLess(thr["counts"]["headers_shortened_findings"], 2)
+        self.assertIn("2 In-Reply-To/References header(s)", md)
+        self.assertIn("could not be retained", md)
+
+        class StubSt:
+            def __init__(self):
+                self.msgs = []
+
+            def radio(self, *a, **k):
+                return "Overview"
+
+            def columns(self, n):
+                return [types.SimpleNamespace(metric=lambda *a, **k: None) for _ in range(n)]
+
+            def warning(self, text):
+                self.msgs.append(text)
+
+            def caption(self, text):
+                self.msgs.append(text)
+
+        st = StubSt()
+        thread_ui.render(st, thr, "k", table=lambda df: None)
+        self.assertTrue(any("2 In-Reply-To/References header(s)" in m and "could not be retained" in m for m in st.msgs))
+
+    def long_refs(self):
+        return ["c%d" % i for i in range(60)]
+
+    def test_shortened_header_of_an_unrelated_conversation_is_not_attributed_to_the_selected_report(self):
+        import thread_reconstruction as TR
+        other = self.mail("shx", "alice@example.com", refs=self.long_refs(), day=1)       # shortened header, its own conversation
+        b1, b2 = self.conv_b()
+        thr = TR.reconstruct([other, b1, b2])
+        self.assertEqual(thr["counts"]["headers_shortened"], 1)
+        md_b = "\n".join(report.thread_section_md(b2, thr))
+        self.assertTrue(md_b)
+        self.assertNotIn("examined only in part", md_b)
+        self.assertNotIn("Long header", md_b)
+        self.assertNotIn("shx@example.com", md_b)
+
+    def test_shortened_header_of_the_selected_conversation_is_disclosed_in_its_report(self):
+        import thread_reconstruction as TR
+        other = self.mail("shx", "alice@example.com", refs=self.long_refs(), day=1)
+        b1, b2 = self.conv_b()
+        thr = TR.reconstruct([other, b1, b2])
+        md_a = "\n".join(report.thread_section_md(other, thr))
+        self.assertIn("Long header(s) shortened in this conversation", md_a)
+        self.assertIn("1 In-Reply-To/References header(s)", md_a)
+
+    def test_global_findings_cap_is_labelled_session_wide_in_a_single_email_report(self):
+        import thread_reconstruction as TR
+        other = self.mail("a_other", "alice@example.com", refs=self.long_refs(), day=1)   # sorts first: it consumes the cap
+        b1, b2 = self.conv_b()
+        with mock.patch.object(TR, "MAX_FINDINGS", 1):
+            thr = TR.reconstruct([other, b1, b2])
+            md_b = "\n".join(report.thread_section_md(b2, thr))
+            md_all = "\n".join(TR.batch_thread_md(thr))
+        self.assertTrue(thr["findings_truncated"])
+        self.assertIn("Session-wide limitation (findings limit)", md_b)
+        self.assertIn("cannot be guaranteed", md_b)
+        self.assertNotIn("Findings limit reached", md_b)                  # the whole-batch wording is not used for one email
+        self.assertNotIn("examined only in part", md_b)                   # the other conversation's shortened header is not shown
+        self.assertNotIn("a_other@example.com", md_b)
+        # whole-batch output keeps disclosing the global limits and the shortened header
+        self.assertIn("Findings limit reached", md_all)
+        self.assertIn("1 In-Reply-To/References header(s)", md_all)
+
+    def test_processing_limit_is_labelled_session_wide_for_one_email_and_global_for_the_batch(self):
+        import thread_reconstruction as TR
+        a1, a2, a3 = self.conv_a()
+        with mock.patch.object(TR, "MAX_EMAILS", 2):
+            thr = TR.reconstruct([a1, a2, a3])
+            sid = next(iter(thr["conversations"][0]["messages"].values()))["scan_id"]
+            md_one = "\n".join(TR.thread_md(thr, sid))
+            md_all = "\n".join(TR.batch_thread_md(thr))
+        self.assertTrue(thr["truncated"])
+        self.assertIn("Session-wide limitation (processing limit)", md_one)
+        self.assertIn("cannot be guaranteed", md_one)
+        self.assertIn("Processing limit reached", md_all)
+
+    def three_unrelated(self):
+        return [self.mail("pl%d" % i, "sender%d@example.com" % i, day=i, subject="Subject-pl%d" % i) for i in (1, 2, 3)]
+
+    def test_email_excluded_by_the_processing_limit_gets_a_minimal_session_wide_notice(self):
+        import thread_reconstruction as TR
+        results = self.three_unrelated()
+        with mock.patch.object(TR, "MAX_EMAILS", 2):
+            thr = TR.reconstruct(results)
+            included = {m["scan_id"] for c in thr["conversations"] for m in c["messages"].values()}
+            excluded = [r for r in results if r["scan_id"] not in included]
+            self.assertEqual(len(excluded), 1)
+            md = "\n".join(TR.thread_md(thr, excluded[0]["scan_id"]))
+            via_report = "\n".join(report.thread_section_md(excluded[0], thr))
+        self.assertIn("Session-wide limitation (processing limit)", md)
+        self.assertIn("was not reconstructed because the session-wide processing limit was reached", md)
+        self.assertIn("No conversation data is available for this email", md)
+        self.assertIn("cannot be guaranteed", md)
+        self.assertEqual(md, via_report)
+        self.assertNotIn("### ", md)                                      # no conversation block
+        self.assertNotIn("CONV-", md)
+        for r in results:                                                 # no identity of ANY email (not even the selected one) is shown
+            self.assertNotIn(r["scan_id"], md)
+        for i in (1, 2, 3):
+            self.assertNotIn("sender%d@example.com" % i, md)
+            self.assertNotIn("Subject-pl%d" % i, md)
+            self.assertNotIn("pl%d@example.com" % i, md)
+
+    def test_unknown_valid_scan_id_under_the_processing_limit_gets_the_cautious_wording_and_invalid_ids_stay_empty(self):
+        import thread_reconstruction as TR
+        with mock.patch.object(TR, "MAX_EMAILS", 2):
+            thr = TR.reconstruct(self.three_unrelated())
+            unknown = "\n".join(TR.thread_md(thr, ia.scan_id_for(b"never supplied")))
+            self.assertEqual(TR.thread_md(thr, "BAD-ID"), [])
+            self.assertEqual(TR.thread_md(thr, ""), [])
+        self.assertIn("may have been excluded from reconstruction", unknown)
+        self.assertNotIn("was not reconstructed because", unknown)
+        self.assertEqual(TR.thread_md(TR.reconstruct(self.three_unrelated()), ia.scan_id_for(b"never supplied")), [])   # no limit hit: still empty
+
+    def test_included_email_keeps_its_processing_limit_notice_and_batch_keeps_the_original_warning(self):
+        import thread_reconstruction as TR
+        results = self.three_unrelated()
+        with mock.patch.object(TR, "MAX_EMAILS", 2):
+            thr = TR.reconstruct(results)
+            included = [m["scan_id"] for c in thr["conversations"] for m in c["messages"].values()]
+            md_in = "\n".join(TR.thread_md(thr, included[0]))
+            md_all = "\n".join(TR.batch_thread_md(thr))
+        self.assertEqual(len(included), 2)
+        self.assertIn("Session-wide limitation (processing limit)", md_in)
+        self.assertIn("### CONV-", md_in)                                 # its own conversation is still shown
+        self.assertIn("cannot be guaranteed", md_in)
+        self.assertIn("Processing limit reached", md_all)
+        self.assertIn("2 of 3 supplied emails", md_all)
+
 
 class PanelEvidence(unittest.TestCase):
     """investigation_panel imports Streamlit at module level, so it is imported against a stub and driven through a recorder."""
