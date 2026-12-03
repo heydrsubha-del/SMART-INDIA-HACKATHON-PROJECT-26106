@@ -51,7 +51,7 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 
 try:
-    from google_Oauth import (
+    from google_oauth import (
         oauth_available,
         clear_saved_token,
         get_cached_access_token,

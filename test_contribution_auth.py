@@ -3,7 +3,7 @@ import base64, hashlib, json, os, tempfile, time, unittest
 from unittest import mock
 
 import contribution_client as cc
-import google_Oauth as go
+import google_oauth as go
 
 BASE, KEY = "https://proj.supabase.co", "sb_publishable_synthetic"
 ITEMS = [{"indicator_type": "domain", "value_norm": "bad-login.example.net"}]
