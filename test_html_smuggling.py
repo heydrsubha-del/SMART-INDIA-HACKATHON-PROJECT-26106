@@ -2,6 +2,7 @@
 import base64
 import unittest
 from email.message import EmailMessage
+from urllib.parse import quote, unquote_to_bytes
 
 import html_smuggling as HS
 import report
@@ -144,13 +145,26 @@ class DataUriTests(unittest.TestCase):
 
 
 class DataUriTruncationTests(unittest.TestCase):
+    PREFIX = quote("<script>atob(1)</script>", safe="")        # percent-encoded: every payload character stays inside the data: URI
+
+    def _payload(self, n):
+        self.assertGreaterEqual(n, len(self.PREFIX))
+        p = self.PREFIX + "A" * (n - len(self.PREFIX))
+        self.assertEqual(len(p), n)                            # encoded payload length is exactly the requested length
+        return p
+
     def _res(self, n):
-        body = "<a href=\"data:text/html,%s\">x</a>" % ("<script>atob(1)</script>" + "A" * n)
-        return HS.analyze(raw=eml(body))
+        payload = self._payload(n)
+        return HS.analyze(raw=eml('<a href="data:text/html,%s">x</a>' % payload)), payload
+
+    def _finding(self, res):
+        found = [x for x in res["findings"] if x["category"] == "data_uri"]
+        self.assertEqual(len(found), 1)
+        return found[0]
 
     def test_below_cap_is_complete(self):
-        res = self._res(1000)
-        f = [x for x in res["findings"] if x["category"] == "data_uri"][0]
+        res, _ = self._res(1000)
+        f = self._finding(res)
         self.assertEqual(res["status"], "ok")
         self.assertFalse(res["incomplete"])
         self.assertNotIn("data_uri_decode_truncated", res["limits_hit"])
@@ -158,27 +172,35 @@ class DataUriTruncationTests(unittest.TestCase):
         self.assertNotIn("decoded_partial", f["derived"])
 
     def test_at_cap_is_complete(self):
-        n = HS.NONB64_DECODE_CHARS - len("<script>atob(1)</script>")
-        res = self._res(n)
+        res, _ = self._res(HS.NONB64_DECODE_CHARS)
+        f = self._finding(res)
+        self.assertEqual(f["derived"]["decode_status"], "ok")
+        self.assertEqual(res["status"], "ok")
         self.assertFalse(res["incomplete"])
+        self.assertNotIn("data_uri_decode_truncated", res["limits_hit"])
+        self.assertNotIn("decoded_partial", f["derived"])
 
     def test_above_cap_is_partial_and_disclosed(self):
-        res = self._res(300000)
-        f = [x for x in res["findings"] if x["category"] == "data_uri"][0]
+        cap = HS.NONB64_DECODE_CHARS
+        res, payload = self._res(cap + 100000)
+        f = self._finding(res)
         self.assertEqual(res["status"], "partial")
-        self.assertTrue(res["incomplete"])
+        self.assertIs(res["incomplete"], True)
         self.assertIn("data_uri_decode_truncated", res["limits_hit"])
-        self.assertEqual(f["derived"]["decode_status"], "truncated")
-        self.assertTrue(f["derived"]["decoded_partial"])
-        self.assertEqual(f["derived"]["decoded_length"], HS.NONB64_DECODE_CHARS)
-        self.assertGreater(f["derived"]["payload_chars_total"], f["derived"]["payload_chars_decoded"])
-        self.assertEqual(f["derived"]["hash_scope"], "decoded_prefix_only")
+        d = f["derived"]
+        self.assertEqual(d["decode_status"], "truncated")
+        self.assertTrue(d["decoded_partial"])
+        self.assertEqual(d["payload_chars_decoded"], cap)
+        self.assertEqual(d["payload_chars_total"], len(payload))
+        self.assertEqual(d["decoded_length"], len(unquote_to_bytes(payload[:cap])))
+        self.assertLess(d["decoded_length"], cap)              # escapes shrink the decoded byte count: it is not the character cap
+        self.assertEqual(d["hash_scope"], "decoded_prefix_only")
         self.assertIn("NOT inspected", f["explanation"])
         self.assertTrue(any("prefix" in x for x in f["limitations"]))
 
     def test_truncation_reaches_report_and_evidence(self):
         import investigation_agent as ia
-        res = self._res(300000)
+        res, _ = self._res(HS.NONB64_DECODE_CHARS + 100000)
         md = "\n".join(report.html_smuggling_md({"html_smuggling": res}))
         self.assertIn("Incomplete analysis", md)
         reg, fnd = ia.build_scan_evidence({"scan_id": ia.scan_id_for(b"x"), "html_smuggling": res})
