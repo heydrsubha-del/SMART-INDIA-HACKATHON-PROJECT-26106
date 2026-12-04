@@ -1452,11 +1452,56 @@ def build_scan_evidence(result):
                 fi("QR code %s was flagged by the URL/QR heuristics (%s); this is an indicator, not a verdict" % (
                     clean(f.get("evidence_id"), 10), clean(inf.get("assessment"), 24)), "suspicious", [j], severity=sev)
 
+    def s_html_smuggling():
+        """Phase 8.3: HTML-smuggling evidence. Emits NOTHING when no HTML source was inspected, or when sources were inspected completely
+        and produced no finding, so existing registers keep their ids. The detector's own HS# ids are kept in metadata (the register
+        namespace stays S#, which validate_scan_register requires). No HTML, script or payload text is copied: only categories, sizes,
+        signature names and source labels. Never changes a score."""
+        h = r.get("html_smuggling")
+        if h is None:
+            return
+        if not isinstance(h, dict) or h.get("status") in ("failed", "error"):
+            i = ev("HS", "html_smuggling", "direct_machine", "HTML smuggling analysis failed%s" % (
+                " (%s)" % clean(h.get("error"), 40) if isinstance(h, dict) and h.get("error") else ""), "failed", "result.html_smuggling")
+            fi("HTML smuggling analysis did not complete; the absence of a finding is not a clean result", "uncertain", [i])
+            return
+        st = h.get("status")
+        finds = [f for f in (h.get("findings") or []) if isinstance(f, dict)]
+        limits = [clean(x, 40) for x in (h.get("limits_hit") or [])][:6] if isinstance(h.get("limits_hit"), list) else []
+        dyn = any(isinstance(s, dict) and s.get("dynamic_code_present") for s in (h.get("sources") or []))
+        n_src = h.get("sources_examined") if isinstance(h.get("sources_examined"), int) else 0
+        if st in (None, "not_applicable") or (st == "ok" and not finds and not dyn):
+            return
+        i = ev("HS", "html_smuggling", "direct_machine", "%d HTML source(s) inspected statically, %d finding(s)%s" % (
+            n_src, len(finds), "; limits reached: " + ", ".join(limits) if limits else ""), "partial" if st == "partial" else "ok",
+            "result.html_smuggling", meta={"sources": n_src, "findings": len(finds), "limits": limits, "dynamic_code": dyn})
+        if st == "partial" or limits:
+            fi("HTML smuggling inspection was incomplete (%s); the absence of a finding is not a clean result" % (", ".join(limits) or "limit reached"), "uncertain", [i])
+        if dyn:
+            fi("Dynamic code construction appears in an HTML source; static inspection may miss logic built at run time", "uncertain", [i])
+        for n, f in enumerate(finds[:12]):
+            inf = f.get("inferred") if isinstance(f.get("inferred"), dict) else {}
+            d = f.get("derived") if isinstance(f.get("derived"), dict) else {}
+            o = f.get("observed") if isinstance(f.get("observed"), dict) else {}
+            src = f.get("source") if isinstance(f.get("source"), dict) else {}
+            sev = clean(f.get("severity"), 10)
+            sig = d.get("signature") if isinstance(d.get("signature"), dict) else {}
+            j = ev("HS", "html_smuggling", "direct_machine", "%s/%s in %s (%s); severity %s%s%s" % (
+                clean(f.get("category"), 24), clean(f.get("subtype"), 40), clean(src.get("filename"), 60), clean(src.get("source_type"), 20), sev,
+                "; decoded bytes begin with %s signature" % clean(sig.get("name"), 20) if sig.get("name") else "",
+                "; decoded SHA-256 %s" % clean(d.get("sha256"), 64) if d.get("sha256") else ""), "ok", "result.html_smuggling.findings[%d]" % n,
+                confidence=clean(f.get("confidence"), 6), meta={"hs_evidence_id": clean(f.get("evidence_id"), 10), "category": clean(f.get("category"), 24),
+                "source_id": clean(src.get("source_id"), 10), "severity": sev, "encoded_length": o.get("encoded_length") if isinstance(o.get("encoded_length"), int) else None,
+                "decoded_length": d.get("decoded_length") if isinstance(d.get("decoded_length"), int) else None})
+            if sev in ("critical", "high", "medium"):
+                fi("HTML smuggling heuristics flagged %s %s (%s); this is an indicator derived from static inspection, not a verdict" % (
+                    clean(f.get("evidence_id"), 10), clean(f.get("category"), 24), clean(inf.get("assessment"), 40)), "suspicious", [j], severity=sev)
+
     for name, fn in (("ML", s_ml), ("authentication", s_auth), ("sender identity", s_identity), ("header anomalies", s_anomalies),
                      ("extortion", s_extortion), ("URLs and indicators", s_urls), ("geolocation", s_geo),
                      ("origin intelligence", s_origin_intel), ("community intelligence", s_community), ("risk inputs", s_inputs),
                      ("campaign fingerprint", s_campaign_dna), ("identity claims", s_identity_claims), ("QR phishing", s_qr),
-                     ("campaign intelligence", s_campaign_intel)):
+                     ("HTML smuggling", s_html_smuggling), ("campaign intelligence", s_campaign_intel)):
         section(name, fn)
     return reg, fnd
 

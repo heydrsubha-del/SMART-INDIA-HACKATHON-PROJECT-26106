@@ -23,6 +23,7 @@ import geolocate
 import header_analysis
 import ioc_extract
 import qr_phishing                              # Phase 8.2: QR phishing detection (optional decoders; fail-soft)
+import html_smuggling                           # Phase 8.3: HTML smuggling detection (static, dependency-free; fail-soft)
 import community_intel
 import risk
 
@@ -67,6 +68,12 @@ def analyze_email(raw, name="uploaded", pipe=None):
         qr_phishing.merge_into_iocs(iocs, qr_result)
     except Exception:
         qr_result = None
+    # Phase 8.3: static HTML smuggling inspection of HTML bodies/attachments. Fail-soft and additive: a fault is recorded as an explicit
+    # "failed" result (never a clean one), nothing is executed or rendered, and no score weight or IOC is changed.
+    try:
+        hs_result = html_smuggling.analyze(raw=raw, parsed=parsed)
+    except Exception as exc:
+        hs_result = html_smuggling.failure_result(type(exc).__name__)
     # A detector fault or malformed output is an explicit ERROR result (-> manual review), never a clean one.
     try:
         extortion = extortion_detection.analyze(parsed.get("full_text", ""))
@@ -232,6 +239,7 @@ def analyze_email(raw, name="uploaded", pipe=None):
         result["community_intel"] = community
     if qr_result is not None:
         result["qr_phishing"] = qr_result
+    result["html_smuggling"] = hs_result
     # Phase 1: additive, traceable evidence. Never alters a score or verdict and never breaks the scan.
     try:
         result["scan_id"] = investigation_agent.scan_id_for(raw)

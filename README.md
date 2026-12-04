@@ -215,6 +215,7 @@ slower LLM stages.
 | `header_analysis.py` | SPF/DKIM/DMARC verdicts, spoofing anomalies, BEC heuristic |
 | `ioc_extract.py` | URL/domain/IP/wallet extraction, look-alike brand detection |
 | `qr_phishing.py` | Phase 8.2 QR phishing engine: image extraction, local QR decoding, QR-specific URL indicators, evidence records |
+| `html_smuggling.py` | Phase 8.3 HTML smuggling engine (static, dependency-free): Base64/Blob/atob/Uint8Array/download/data-URI detection, HS# evidence |
 | `qr_redirect.py` | Optional, off-by-default bounded redirect inspector for QR URLs (SSRF-protected) |
 | `geolocate.py` | IP → location/infrastructure (live API + offline cache, optional GeoLite2) |
 | `tor_check.py` | Published Tor exit-node list lookups, throttled auto-refresh |
@@ -951,3 +952,42 @@ The decoding time budget is checked between images and between pre-processing va
 **Known limitations.** Damaged, tiny, curved or low-contrast codes may not decode (reported as "QR-like region not decodable", an uncertain finding). Only the first frame of animated images is read. Images served remotely, inside PDFs, nested archives or password-protected archives are not seen. Offline heuristics cannot prove a destination safe. The brand-context check uses the existing short brand list. Verification status and remaining limitations are recorded in `REVIEW.md`.
 
 **Integration interfaces.** `qr_phishing.analyze(raw=None, parsed=None, iocs=None, redirects=None) -> dict` (never raises), `qr_phishing.merge_into_iocs(iocs, qr)`, `qr_phishing.decoder_status()`, `qr_phishing.analyze_url(url)` (reusable URL judge), `report.qr_phishing_md(result)`.
+
+## Phase 8.3 - HTML Smuggling Detection
+
+**Status: implementation delivered, verification pending.** No test, compile check, scan or benchmark has been run by the author; independent verification is reserved for review.
+
+### Architecture
+`html_smuggling.py` is an independent, dependency-free engine (standard library only). `analyzer.analyze_email` calls `html_smuggling.analyze(raw=raw, parsed=parsed)` once, fail-soft, and stores the result at `result["html_smuggling"]`. `investigation_agent.build_scan_evidence` adds an `HS` evidence section, `report.html_smuggling_md` renders it inside report section 9. `app.py`, `email_parser.py`, `risk.py` and all score weights are unchanged; the dashboard is left to Phase 8.10.
+
+```
+raw .eml / parsed attachments -> collect_sources (bounded MIME walk) -> per-source inspection
+   -> script + event-handler contexts, API patterns, Base64 candidates, data: URIs, download anchors
+   -> strict bounded Base64 decode (hash + signature only) -> correlation -> HS# evidence -> result["html_smuggling"]
+```
+
+### Supported HTML sources
+`text/html` bodies (including parts the parser does not keep), `application/xhtml+xml`, `image/svg+xml`, and attachments named `.html .htm .xhtml .shtml .svg .mht .hta`. Parsed attachments are used as a fallback. HTML inside archives is not opened (stated as a limitation).
+
+### Detection methodology
+A single API never establishes intent; findings come from payload observations or from correlated constructions.
+- **Base64**: strict validation (alphabet, length, padding, no mixed standard/URL-safe), decoded-size cap, bounded nested-layer decoding (default 3), SHA-256, entropy, printable ratio, signature check. Ordinary text-like Base64 is counted, not flagged.
+- **Signatures** (observation of first bytes, never a file-type conclusion): ZIP, Java-archive candidate (ZIP with `META-INF/`/`.class` name in the first 64 KB), RAR, 7z, PDF, PE (MZ plus PE header at `e_lfanew`; MZ alone is reported as `mz_unverified`), ELF, Java class, gzip, CAB, OLE2.
+- **Construction**: `atob`, `new Blob`, Blob MIME type, `URL.createObjectURL`, `new Uint8Array`/`Uint8Array.from`/`charCodeAt`, `createElement('a')`, `download` assignment, `click()`, `msSaveBlob`/`saveAs`, location/`window.open` navigation. Correlated per script block or inline handler (strong) and document-wide (confidence reduced). Subtypes: `decoded_payload_blob_download` (high; critical with a PE signature in the same scope), `decoded_payload_blob` (medium), `blob_download` without encoded input (low: also used by legitimate export features), `blob_object_url` (low).
+- **Data URIs**: `text/html`, SVG with script, `application/octet-stream`, archive/executable/PDF types, percent-encoded and Base64 forms, MIME/signature mismatch on benign media types (high); an `<a download>` pointing at the URI raises severity one level. Never rendered.
+- Severity/confidence are deterministic rule outputs (base + additive terms, documented in code), not probabilities. Confidence labels: high >= 0.75, medium >= 0.5, else low.
+
+### Evidence format
+Findings are `HS1..HSn` (deterministic, document order, deduplicated). Each has: `source` (source id, filename, MIME part, type, content type), `location` (element, context kind, character offsets, line), `observed` (patterns, encoded length, bounded excerpt: head/tail/length only, never a whole payload), `derived` (decoded length, SHA-256, signature + basis, layers, entropy, decoded kind), `inferred` (assessment, conclusion, severity, confidence), `indicators` (label + basis observed/derived/inferred), `explanation`, `observed_utc`, `provenance` (module, version, `executed_content: false`), `limitations`, `related` (real HS ids). In the scanner register they appear as `S#` evidence of type `HS` (the register validator requires `S#`); the detector id is in `metadata.hs_evidence_id`. Nothing is added to the register when no HTML source exists or when sources were fully inspected with no finding and no dynamic code (existing ids stay stable); failure or incompleteness always adds an `uncertain` finding.
+
+### Security protections
+No JavaScript execution, no HTML rendering, no `eval`/`exec`, no browser, no network, no filesystem writes, no archive extraction; decoded bytes exist in memory only to hash and match signatures. MIME types and filenames are not trusted. All excerpts are bounded and control-character-free; the report escapes Markdown. A detector fault becomes `status: failed` (evidence + report show a gap), never a clean verdict.
+
+### Resource limits (environment `SIH26106_HS_<NAME>`, clamped to a ceiling, invalid values fall back)
+`MAX_RAW_BYTES` 25 MB, `MAX_MIME_PARTS` 200, `MAX_SOURCES` 25, `MAX_HTML_CHARS` 2,000,000 per source, `MAX_TOTAL_HTML_CHARS` 6,000,000, `MAX_CONTEXTS` 300, `MAX_B64_CANDIDATES` 60 per source, `MAX_DECODED_BYTES` 4 MB per payload, `MAX_TOTAL_DECODED` 16 MB, `MAX_DEPTH` 3, `MAX_FINDINGS` 100, `MIN_B64_CHARS` 128. Reaching any limit sets `status: partial`, `incomplete: true` and lists it in `limits_hit`.
+
+### Dependencies and interfaces
+No new dependency. `html_smuggling.analyze(raw=None, parsed=None) -> dict` (never raises), `failure_result(reason)`, `collect_sources`, `decode_base64`, `signature_of`, `for_evidence`; `report.html_smuggling_md(result)`. Result keys: `status` (`not_applicable|ok|partial|failed`), `incomplete`, `limits_hit`, `sources_examined`, `sources`, `findings`, `finding_count`, `max_severity`, `limitations`, `limits`, `analyzed_utc`, `version`, `error`.
+
+### Known limitations
+Static only: strings assembled at run time, aliased APIs, `eval`/`Function`/`fromCharCode` chains and payloads split across string concatenation are not resolved (dynamic code is reported as a limitation); Base64 split into concatenated literals is not reassembled; HTML in archives and remote scripts are not inspected; signatures cover only the first bytes; heuristics are rule-based and have not been calibrated on a corpus. The result adds no score weight: findings are indicators for the analyst.

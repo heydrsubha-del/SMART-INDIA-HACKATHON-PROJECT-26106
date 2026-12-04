@@ -178,6 +178,77 @@ def qr_phishing_md(result):
         return []
 
 
+def html_smuggling_md(result):
+    """Markdown for result["html_smuggling"] (Phase 8.3): [] when absent or not applicable (no HTML source). NEVER raises. Read-only.
+    Observed evidence, derived evidence and the inferred assessment are shown separately. Excerpts are bounded and shown as inert code,
+    never a whole payload; every value is escaped for Markdown. 'No findings' is worded as a statement about what was inspected."""
+    try:
+        h = result.get("html_smuggling") if isinstance(result, dict) else None
+        if not isinstance(h, dict) or h.get("status") in (None, "not_applicable"):
+            return []
+        t = lambda v, n=160: md_cell(str(v if v is not None else "-")[:n]).replace("`", "'")
+        st = h.get("status")
+        finds = [f for f in (h.get("findings") or []) if isinstance(f, dict)]
+        out = ["### HTML smuggling detection (Phase 8.3)", "",
+               "_Status: **%s**. %s HTML source(s) inspected statically, %s finding(s), highest severity %s. Nothing was executed, rendered, opened or "
+               "extracted; decoded bytes were only hashed and matched against signatures. Findings are indicators and do not change the score._" % (
+                   t(st), t(h.get("sources_examined", 0)), t(len(finds)), t(h.get("max_severity") or "none")), ""]
+        if st == "failed":
+            out += ["> **HTML smuggling check not completed** (%s). This is a gap, not a clean result." % t(h.get("error")), ""]
+        elif h.get("incomplete"):
+            out += ["> **Incomplete analysis:** %s. The absence of a finding is not a clean result." % t(", ".join(map(str, (h.get("limits_hit") or [])[:8])), 300), ""]
+        for s in [x for x in (h.get("sources") or []) if isinstance(x, dict)][:25]:
+            api = s.get("api_observations") if isinstance(s.get("api_observations"), dict) else {}
+            out.append("- _Source %s:_ `%s` (%s), %s characters%s, %s script context(s), %s finding(s); API occurrences seen (observation only): %s%s" % (
+                t(s.get("source_id"), 10), t(s.get("filename"), 80), t(s.get("source_type"), 20), t(s.get("characters_inspected")),
+                ", truncated" if s.get("truncated") else "", t(s.get("script_contexts")), t(s.get("findings")),
+                t(", ".join("%s x%s" % (k, v) for k, v in sorted(api.items())) or "none", 200), "; dynamic code present" if s.get("dynamic_code_present") else ""))
+        if out[-1] != "":
+            out.append("")
+        if not finds and st == "ok":
+            out += ["_No HTML smuggling indicator was found in the content that was inspected. This is not a safety verdict._", ""]
+        titles = (("smuggling_chain", "Suspicious construction patterns (Blob / Object URL / atob / Uint8Array / download trigger)"),
+                  ("base64_payload", "Base64 payload observations"), ("data_uri", "Data URI findings"), ("download_trigger", "Download-triggering patterns"))
+        shown = 0
+        for cat, title in titles:
+            group = [f for f in finds if f.get("category") == cat]
+            if not group:
+                continue
+            out += ["**%s**" % title, ""]
+            for f in group:
+                if shown >= 40:
+                    break
+                shown += 1
+                o, d, i = (f.get(k) if isinstance(f.get(k), dict) else {} for k in ("observed", "derived", "inferred"))
+                src = f.get("source") if isinstance(f.get("source"), dict) else {}
+                loc = f.get("location") if isinstance(f.get("location"), dict) else {}
+                sig = d.get("signature") if isinstance(d.get("signature"), dict) else {}
+                pats = ", ".join("%s x%s (line %s)" % (t(p.get("pattern"), 30), t(p.get("occurrences"), 6), t(p.get("line"), 8)) for p in (o.get("patterns") or [])[:8] if isinstance(p, dict))
+                out += ["**%s** - %s / `%s` in `%s` (%s) - severity %s, confidence %s (%s)" % (
+                            t(f.get("evidence_id"), 10), t(cat, 24), t(f.get("subtype"), 40), t(src.get("filename"), 80), t(src.get("source_type"), 20),
+                            t(f.get("severity"), 10), t(f.get("confidence"), 8), t(f.get("confidence_score"), 6)), "",
+                        "- _Observed:_ element `%s`, context %s, characters %s-%s, line %s%s%s%s%s" % (
+                            t(loc.get("element"), 20), t(loc.get("kind"), 20), t(loc.get("char_start"), 10), t(loc.get("char_end"), 10), t(loc.get("line"), 8),
+                            "; patterns: " + pats if pats else "",
+                            "; encoded length %s" % t(o.get("encoded_length"), 10) if o.get("encoded_length") is not None else "",
+                            "; Blob MIME types: " + t(", ".join(map(str, o.get("blob_mime_types") or [])), 120) if o.get("blob_mime_types") else "",
+                            "; excerpt `%s`" % t(o.get("excerpt"), 120) if o.get("excerpt") else ""),
+                        "- _Derived:_ " + ("decoded length %s, SHA-256 `%s`, layers %s, observed signature `%s` (%s)" % (
+                            t(d.get("decoded_length"), 10), t(d.get("sha256"), 64), t(d.get("layers"), 4), t(sig.get("name"), 24), t(sig.get("basis"), 120))
+                            if d.get("sha256") else "no decoded payload"),
+                        "- _Indicators:_ " + (t("; ".join("%s [%s]" % (x.get("label"), x.get("basis")) for x in (f.get("indicators") or [])[:8] if isinstance(x, dict)), 500) or "none"),
+                        "- _Inferred:_ %s. %s%s" % (t(i.get("conclusion"), 300), t(f.get("explanation"), 300),
+                                                   " Related evidence: " + t(", ".join(map(str, f.get("related") or [])), 80) if f.get("related") else ""),
+                        "- _Limitations:_ " + t(" ".join(map(str, (f.get("limitations") or [])[:2])), 400), ""]
+        if len(finds) > shown:
+            out += ["_Showing %d of %d findings; the rest are in the stored result._" % (shown, len(finds)), ""]
+        out += ["**Limitations:** " + " ".join(t(s, 300) for s in (h.get("limitations") or [])[:6]),
+                "_Analysed %s by html_smuggling %s._" % (t(h.get("analyzed_utc"), 30), t(h.get("version"), 12)), ""]
+        return out
+    except Exception:
+        return []
+
+
 def entity_graph_md(result):
     """Markdown for the precomputed result["entity_graph"]. NEVER raises. Read-only: no database access. A result with no
     "entity_graph" key at all (older scans) yields nothing; a present-but-failed/incomplete graph states WHY, so it can never
@@ -461,7 +532,7 @@ def _scan_evidence_core(result):
         out += ["### Machine findings", ""] + (ia.findings_table_md(fnd, reg) if fnd else ["_No structured machine findings were recorded._"])
         out += ["", "### Evidence", ""] + (ia.evidence_table_md(reg) if reg else ["_No evidence was recorded for this scan._"])
         out += ["", ia.EVIDENCE_LEGEND, ""] + availability_md(reg)
-        return out + campaign_intel_md(result) + entity_graph_md(result) + qr_phishing_md(result)
+        return out + campaign_intel_md(result) + entity_graph_md(result) + qr_phishing_md(result) + html_smuggling_md(result)
     except Exception as exc:
         return head + ["> **Evidence register could not be rendered** (%s). It is unverified; scores and verdicts are unaffected." % type(exc).__name__, ""]
 

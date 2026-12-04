@@ -295,6 +295,10 @@ class ScoringAndVerifiedOnly(Base):
             qr = dict(result.get("qr_phishing", {}))
             qr.pop("analyzed_utc", None)
             result["qr_phishing"] = qr
+            hs = dict(result.get("html_smuggling", {}))      # Phase 8.3 timestamps are per-run wall-clock values
+            hs.pop("analyzed_utc", None)
+            hs["findings"] = [{k: v for k, v in f.items() if k != "observed_utc"} for f in hs.get("findings", []) if isinstance(f, dict)]
+            result["html_smuggling"] = hs
             graph = dict(result.get("entity_graph", {}))
             edges = [dict(edge) for edge in graph.get("edges", [])]
             for edge in edges:
