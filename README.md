@@ -472,23 +472,24 @@ project-owned credentials are included in this repository.
 1. In [Google Cloud Console](https://console.cloud.google.com/), create a
    project, enable the **Gmail API**, and create an OAuth 2.0 Client ID
    (Desktop or Web application type both work).
-2. Download the client JSON and save it as `client_secret.json` in the
-   project root (use `client_secret.example.json` as a reference for the
-   expected shape), or point `SIH26106_GOOGLE_CLIENT_SECRETS` at another
-   path.
-3. If the app isn't running at `http://localhost:8501`, register your
-   actual URL as an authorized redirect URI and set
-   `SIH26106_GOOGLE_REDIRECT_URI` to match.
+2. Create a **Web application** OAuth client and keep its client ID and
+   client secret private. Set `SIH26106_GOOGLE_CLIENT_CONFIG` to the JSON
+   contents of Google's downloaded client file, or set
+   `SIH26106_GOOGLE_CLIENT_SECRETS` to that file's path. Do not commit the
+   downloaded file.
+3. Add this exact **Authorized redirect URI** in Google Cloud Console:
+   `http://localhost:8501`. Set `SIH26106_GOOGLE_REDIRECT_URI` to that same
+   exact value when using a different local host, port, or deployed URL.
 4. Install `google-auth` and `google-auth-oauthlib` (already in
    `requirements.txt`).
 
-The app never collects your Google password. Only a scoped OAuth token is
-stored locally, in `.sih26106_google_token.json`, with the signed-in address
-cached in `.google_email_cache.json`. Both files are gitignored. They grant
-access to your mailbox, so **never commit, share or upload them**. To revoke
+The app never collects your Google password. OAuth access and refresh tokens
+are kept in the current Streamlit browser session's server-side session state;
+they are not written to token files and are cleared when you sign out or the
+session ends. The signed-in address may be cached separately. To revoke
 access at any time, remove the app at
 [myaccount.google.com/permissions](https://myaccount.google.com/permissions)
-and delete the token file.
+and sign out of the current app session.
 </details>
 
 <details>
@@ -499,9 +500,32 @@ Sign-in for **Outlook / Microsoft 365** and **Yandex** is handled by
 your own OAuth application with each provider and configure the client
 details in those modules.
 
-- All providers share the same app redirect URI. The app tells them apart by
-  a provider-specific `state` prefix, so register the URL where your app is
-  running (by default `http://localhost:8501`) as the redirect URI.
+- In Microsoft Entra ID, add a **Web** platform redirect URI exactly equal
+  to `http://localhost:8501`. Configure `SIH26106_MS_CLIENT_CONFIG` with
+  JSON containing your app's `client_id`, `client_secret`, and optional
+  `tenant` (defaults to `common`), or place that JSON in the ignored local
+  file `client_secret_microsoft.json`. Set `SIH26106_MS_REDIRECT_URI` to the
+  exact registered URI if you use a different host or port. The app uses
+  signed state and PKCE for the authorization-code callback.
+- Google and Microsoft each register the same local callback,
+  `http://localhost:8501`; both codes are handled by the existing app
+  callback. Tokens remain in the current browser session's server-side
+  session state and are not written to token files.
+- Start locally with `streamlit run app.py` (default port 8501). If you use
+  another port, register that exact localhost URI with **both** providers
+  and set `SIH26106_GOOGLE_REDIRECT_URI` and `SIH26106_MS_REDIRECT_URI` to
+  the same exact URI. OAuth state is signed with a process-local random key;
+  set `SIH26106_OAUTH_STATE_SECRET` to a private random value of at least 32
+  bytes only when multiple app workers need to share callback state.
+
+PowerShell example (start Streamlit from the project root after saving both
+provider files described above):
+
+```powershell
+$env:SIH26106_GOOGLE_REDIRECT_URI = 'http://localhost:8501'
+$env:SIH26106_MS_REDIRECT_URI = 'http://localhost:8501'
+streamlit run app.py
+```
 - Microsoft 365 often requires OAuth2 for IMAP. If password sign-in is
   rejected, use **Sign in with Outlook**.
 - Signed-in addresses are cached in `.microsoft_email_cache.json` and
@@ -579,7 +603,11 @@ helps for demos and air-gapped labs.
 | `SIH26106_VT_API_KEY` | VirusTotal cloud fallback for attachment scanning | *(unset)* |
 | `SIH26106_COHERE_API_KEY` | Cohere cloud fallback for semantic embeddings | *(unset)* |
 | `SIH26106_GOOGLE_CLIENT_SECRETS` | Path to your Google OAuth client JSON | `client_secret.json` |
+| `SIH26106_GOOGLE_CLIENT_CONFIG` | Google OAuth client JSON text (alternative to a client file) | *(unset)* |
 | `SIH26106_GOOGLE_REDIRECT_URI` | Google OAuth redirect URI | `http://localhost:8501` |
+| `SIH26106_MS_CLIENT_CONFIG` | Microsoft JSON with `client_id`, `client_secret`, optional `tenant` | *(unset)* |
+| `SIH26106_MS_REDIRECT_URI` | Microsoft OAuth redirect URI | `http://localhost:8501` |
+| `SIH26106_OAUTH_STATE_SECRET` | Optional stable secret for signing OAuth state across app workers | *(process-local random key)* |
 | `SIH26106_QR_REDIRECT_ANALYSIS` | `1` enables bounded redirect inspection of QR URLs (ignored in offline mode) | *(off)* |
 | `SIH26106_QR_MAX_*` (images, image bytes/pixels/side, per-image and total codes, archive limits, seconds, HTML characters) | QR processing limits; values are clamped to absolute ceilings, see *Resource ceilings* in Phase 8.2 | defaults in the table there |
 

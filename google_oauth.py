@@ -22,9 +22,9 @@ address).
 
 The user's Google password is never collected by the application.
 
-Public hosting: set SIH26106_MULTIUSER=1 so tokens live only in each visitor's
-own session, and supply the OAuth client through SIH26106_GOOGLE_CLIENT_CONFIG
-instead of a file.
+Tokens live only in the current Streamlit browser session, in both local and
+hosted mode. Supply the OAuth client through SIH26106_GOOGLE_CLIENT_CONFIG or
+an ignored local client-secret file.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ import json
 import os
 import secrets
 from pathlib import Path
+from oauth_state import pack as _pack_oauth_state, unpack as _unpack_oauth_state
 
 GMAIL_IMAP_SCOPE = "https://mail.google.com/"
 # Requested alongside the IMAP scope purely so the access token can also be
@@ -47,16 +48,12 @@ GMAIL_IMAP_SCOPE = "https://mail.google.com/"
 GOOGLE_EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
 OAUTH_SCOPES = [GMAIL_IMAP_SCOPE, GOOGLE_EMAIL_SCOPE, "openid"]
 DEFAULT_CLIENT_SECRETS = "client_secret.json"
-DEFAULT_TOKEN_FILE = ".sih26106_google_token.json"
 # Streamlit's default local port. Override with SIH26106_GOOGLE_REDIRECT_URI
 # (e.g. to your deployed https://... URL) when the app isn't served here.
 DEFAULT_REDIRECT_URI = "http://localhost:8501"
 
-# Public-hosting mode (set SIH26106_MULTIUSER=1). In this mode a visitor's
-# Google token is kept ONLY in that visitor's own session (server memory) --
-# never written to a file, so it can never be picked up by another visitor,
-# and it disappears when the session ends. Locally (the default) the token is
-# still cached in a file so you don't have to sign in every restart.
+# Google tokens are kept only in that visitor's server-side Streamlit
+# session; they are never written to a reusable local token file.
 MULTIUSER = os.environ.get("SIH26106_MULTIUSER", "").strip().lower() in (
     "1", "true", "yes", "on"
 )
@@ -79,10 +76,6 @@ def _client_secret_path() -> Path:
     return Path(os.getenv("SIH26106_GOOGLE_CLIENT_SECRETS", DEFAULT_CLIENT_SECRETS))
 
 
-def _token_path() -> Path:
-    return Path(os.getenv("SIH26106_GOOGLE_TOKEN_FILE", DEFAULT_TOKEN_FILE))
-
-
 def redirect_uri() -> str:
     """The URL Google should send the browser back to after sign-in.
 
@@ -90,7 +83,7 @@ def redirect_uri() -> str:
     URI registered on the OAuth client, and must be the URL this app is
     actually reachable at for whoever is testing it.
     """
-    return os.getenv("SIH26106_GOOGLE_REDIRECT_URI", DEFAULT_REDIRECT_URI).strip().rstrip("/")
+    return os.getenv("SIH26106_GOOGLE_REDIRECT_URI", DEFAULT_REDIRECT_URI).strip()
 
 
 def _client_config_source() -> tuple[str | None, str]:
@@ -156,8 +149,7 @@ def _session_state():
 
 
 def _credentials_json(creds) -> str:
-    """creds.to_json() with any ID token removed. The ID token is only used for the optional contribution
-    sign-in and must never be saved with the Gmail credentials (all other fields, incl. refresh_token, stay)."""
+    """Serialize Gmail credentials without the optional contribution ID token."""
     raw = creds.to_json()
     try:
         data = json.loads(raw)
@@ -170,15 +162,7 @@ def _credentials_json(creds) -> str:
 
 
 def _save_credentials(creds) -> None:
-    if MULTIUSER:
-        _session_state()[SESSION_TOKEN_KEY] = _credentials_json(creds)
-        return
-    path = _token_path()
-    path.write_text(_credentials_json(creds), encoding="utf-8")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    _session_state()[SESSION_TOKEN_KEY] = _credentials_json(creds)
 
 
 def _load_credentials():
@@ -188,26 +172,20 @@ def _load_credentials():
         return None
 
     try:
-        if MULTIUSER:
-            raw = _session_state().get(SESSION_TOKEN_KEY)
-            if not raw:
-                return None
-            data = json.loads(raw)
-        else:
-            path = _token_path()
-            if not path.is_file():
-                return None
-            data = json.loads(path.read_text(encoding="utf-8"))
+        raw = _session_state().get(SESSION_TOKEN_KEY)
+        if not raw:
+            return None
+        data = json.loads(raw)
         return Credentials.from_authorized_user_info(data, OAUTH_SCOPES)
     except Exception:
         return None
 
 
 def get_cached_access_token():
-    """Return a token from a previous sign-in without ever opening a browser.
+    """Return a token from this browser session without opening a browser.
 
-    Refreshes silently if the saved token is expired but still has a refresh
-    token. Returns None if the user has never signed in, or the saved token
+    Refreshes silently if the session token is expired but still has a
+    refresh token. Returns None if the user has never signed in, or the token
     can no longer be refreshed -- callers should fall back to showing the
     'Sign in with Google' link in that case.
     """
@@ -254,13 +232,9 @@ def _nonce_hash(raw_nonce: str) -> str:
 
 
 def _unpack_nonce(state: str) -> str | None:
-    """Recover the raw nonce packed by _pack_state, or None if `state` is not one of ours."""
-    try:
-        padded = state + "=" * (-len(state) % 4)
-        nonce = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8").split(".", 2)[0]
-        return nonce or None
-    except Exception:
-        return None
+    """Recover the authenticated nonce packed by _pack_state."""
+    values = _unpack_oauth_state(state, "google")
+    return values.get("nonce") if values else None
 
 
 def _jwt_claims(token) -> dict | None:
@@ -323,20 +297,22 @@ def _pack_state(code_verifier: str, email_hint: str = "", nonce: str | None = No
     appended last and un-split, so an address containing "." is safe.
     """
     nonce = nonce or _generate_nonce()
-    payload = f"{nonce}.{code_verifier}.{email_hint}".encode("utf-8")
-    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+    return _pack_oauth_state(
+        "google", nonce=nonce, code_verifier=code_verifier, email_hint=email_hint
+    )
 
 
 def _unpack_state(state: str) -> tuple[str, str] | None:
     """Recover (code_verifier, email_hint) packed by _pack_state, or None
     if `state` doesn't look like one of ours (e.g. it's missing, or a stale
     link from before this packing scheme existed)."""
-    try:
-        padded = state + "=" * (-len(state) % 4)
-        _nonce, code_verifier, email_hint = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8").split(".", 2)
-        return code_verifier, email_hint
-    except Exception:
+    values = _unpack_oauth_state(state, "google")
+    if not values:
         return None
+    verifier = values.get("code_verifier", "")
+    if not (43 <= len(verifier) <= 128):
+        return None
+    return verifier, values.get("email_hint", "")
 
 
 def _build_flow(state: str | None = None, code_verifier: str | None = None):
@@ -405,7 +381,9 @@ def exchange_code_for_token(code: str, state: str | None = None) -> tuple[str, s
     the query params so a page refresh doesn't try to reuse a spent code.
     """
     unpacked = _unpack_state(state) if state else None
-    code_verifier, email_hint = unpacked if unpacked else (None, "")
+    if not unpacked:
+        raise ValueError("Google OAuth state is missing, invalid, or expired. Start sign-in again.")
+    code_verifier, email_hint = unpacked
     flow = _build_flow(state=state, code_verifier=code_verifier)
     if code_verifier:
         flow.fetch_token(code=code, code_verifier=code_verifier)
@@ -425,13 +403,7 @@ def clear_saved_token() -> None:
         _session_state().pop("_contrib_session", None)      # contribution_client.SESSION_KEY: sign-out ends it too
     except Exception:
         pass
-    if MULTIUSER:
-        try:
-            _session_state().pop(SESSION_TOKEN_KEY, None)
-        except Exception:
-            pass
-        return
     try:
-        _token_path().unlink(missing_ok=True)
+        _session_state().pop(SESSION_TOKEN_KEY, None)
     except Exception:
         pass

@@ -20,8 +20,13 @@ Azure app registration: delegated permissions offline_access, openid, email,
 https://outlook.office.com/IMAP.AccessAsUser.All. NOTE: client secrets in Azure
 expire (max 24 months) -- when one does, sign-in AND token refresh both start
 failing, so last_error() will say invalid_client.
+
+OAuth tokens are kept only in the current Streamlit browser session and are
+never written to a reusable local token file.
 """
 import json
+import base64
+import hashlib
 import os
 import secrets
 import time
@@ -29,9 +34,9 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from safe_http import open_https
+from oauth_state import pack as _pack_oauth_state, unpack as _unpack_oauth_state
 
 _CLIENT_SECRET_PATH = "client_secret_microsoft.json"
-_TOKEN_CACHE_PATH = ".microsoft_oauth_token_cache.json"
 _CLIENT_CONFIG_ENV = "SIH26106_MS_CLIENT_CONFIG"
 
 _AUTHORITY = "https://login.microsoftonline.com/{tenant}"
@@ -41,6 +46,7 @@ _SCOPES = (
 )
 
 STATE_PREFIX = "msoauth:"
+_SESSION_TOKEN_KEY = "_microsoft_oauth_credentials"
 
 _LAST_ERROR = None
 
@@ -87,12 +93,12 @@ def oauth_available():
 
 
 def redirect_uri():
-    return (
+    return str(
         os.environ.get("SIH26106_MS_REDIRECT_URI")
         or os.environ.get("SIH26106_REDIRECT_URI")
         or os.environ.get("SIH26106_GOOGLE_REDIRECT_URI")
         or "http://localhost:8501"
-    ).rstrip("/")
+    ).strip()
 
 
 def _authority():
@@ -104,7 +110,11 @@ def get_authorization_url(email_hint=None):
     data = _load_client_secret()
     if not data:
         raise RuntimeError(client_secret_issue() or "Microsoft OAuth is not configured.")
-    state = STATE_PREFIX + secrets.token_urlsafe(24)
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode("ascii")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    state = STATE_PREFIX + _pack_oauth_state(
+        "microsoft", code_verifier=verifier, email_hint=email_hint or ""
+    )
     params = {
         "client_id": data["client_id"],
         "response_type": "code",
@@ -112,6 +122,8 @@ def get_authorization_url(email_hint=None):
         "response_mode": "query",
         "scope": _SCOPES,
         "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
         "prompt": "select_account",
     }
     if email_hint:
@@ -157,6 +169,12 @@ def exchange_code_for_token(code, state=None):
     data = _load_client_secret()
     if not data:
         raise RuntimeError(client_secret_issue() or "Microsoft OAuth is not configured.")
+    if not isinstance(state, str) or not state.startswith(STATE_PREFIX):
+        raise ValueError("Microsoft OAuth state is missing. Start sign-in again.")
+    transaction = _unpack_oauth_state(state[len(STATE_PREFIX):], "microsoft")
+    verifier = transaction.get("code_verifier", "") if transaction else ""
+    if not (43 <= len(verifier) <= 128):
+        raise ValueError("Microsoft OAuth state is invalid or expired. Start sign-in again.")
     token_resp = _post_form(
         f"{_authority()}/oauth2/v2.0/token",
         {
@@ -166,6 +184,7 @@ def exchange_code_for_token(code, state=None):
             "code": code,
             "redirect_uri": redirect_uri(),
             "scope": _SCOPES,
+            "code_verifier": verifier,
         },
     )
     access_token = token_resp.get("access_token")
@@ -187,8 +206,8 @@ def _save_token_cache(token_resp):
             "refresh_token": token_resp.get("refresh_token"),
             "expires_at": time.time() + float(token_resp.get("expires_in", 3600)) - 120,
         }
-        with open(_TOKEN_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
+        import streamlit as st
+        st.session_state[_SESSION_TOKEN_KEY] = cache
     except Exception:
         pass
 
@@ -227,8 +246,8 @@ def _refresh(cache):
 
 def get_cached_access_token():
     try:
-        with open(_TOKEN_CACHE_PATH, "r", encoding="utf-8") as f:
-            cache = json.load(f) or {}
+        import streamlit as st
+        cache = st.session_state.get(_SESSION_TOKEN_KEY) or {}
     except Exception:
         return None
     if not cache.get("access_token"):
@@ -240,6 +259,7 @@ def get_cached_access_token():
 
 def clear_saved_token():
     try:
-        os.remove(_TOKEN_CACHE_PATH)
-    except OSError:
+        import streamlit as st
+        st.session_state.pop(_SESSION_TOKEN_KEY, None)
+    except Exception:
         pass

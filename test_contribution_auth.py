@@ -298,8 +298,7 @@ class GoogleNonce(unittest.TestCase):
     def _exchange(self, id_token, nonce, multiuser=True, tmp=None):
         creds = FakeCreds(id_token); flow = FakeFlow(creds); ss = {}
         with mock.patch.object(go, "_build_flow", return_value=flow), mock.patch.object(go, "MULTIUSER", multiuser), \
-             mock.patch.object(go, "_session_state", return_value=ss), \
-             mock.patch.object(go, "_token_path", return_value=tmp):
+             mock.patch.object(go, "_session_state", return_value=ss):
             out = go.exchange_code_for_token("code", state=make_state(nonce))
         return out, ss
 
@@ -322,12 +321,15 @@ class GoogleNonce(unittest.TestCase):
         self.assertNotIn("id_token", saved); self.assertNotIn(idt, ss[go.SESSION_TOKEN_KEY])
         self.assertEqual((saved["token"], saved["refresh_token"], saved["client_id"], saved["scopes"]), ("ya29.synthetic", "1//rt", "cid", ["openid"]))
 
-    def test_id_token_not_written_to_token_file(self):
+    def test_gmail_tokens_stay_in_session_and_never_write_a_token_file(self):
         from pathlib import Path
         idt = jwt(nonce=go._nonce_hash("RAW"))
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "tok.json"; self._exchange(idt, "RAW", multiuser=False, tmp=p)
-            text = p.read_text(); self.assertNotIn(idt, text); self.assertIn("refresh_token", text)
+            p = Path(d) / "tok.json"; _out, ss = self._exchange(idt, "RAW", multiuser=False, tmp=p)
+            self.assertFalse(p.exists())
+            saved = json.loads(ss[go.SESSION_TOKEN_KEY])
+            self.assertNotIn("id_token", saved); self.assertNotIn(idt, ss[go.SESSION_TOKEN_KEY])
+            self.assertEqual(saved["refresh_token"], "1//rt")
 
     def test_session_failure_never_breaks_gmail_login(self):
         creds = FakeCreds(jwt(nonce=go._nonce_hash("RAW"))); flow = FakeFlow(creds); calls = {"n": 0}

@@ -11619,7 +11619,7 @@ if active_panel == "Dashboard":
                                     st.caption("Must match a redirect URI registered on the Google OAuth client.")
                                     _r = st.text_input("App URL", value=google_redirect_uri(), key="google_redirect_uri_input", label_visibility="collapsed")
                                     if _r.strip():
-                                        os.environ["SIH26106_GOOGLE_REDIRECT_URI"] = _r.strip().rstrip("/")
+                                        os.environ["SIH26106_GOOGLE_REDIRECT_URI"] = _r.strip()
 
                 with _b2:
                     with st.container(border=True, key="auth_microsoft_box"):
@@ -11664,7 +11664,7 @@ if active_panel == "Dashboard":
                                     st.caption("Must match a redirect URI registered on the Azure app registration.")
                                     _r = st.text_input("App URL", value=microsoft_oauth.redirect_uri(), key="microsoft_redirect_uri_input", label_visibility="collapsed")
                                     if _r.strip():
-                                        os.environ["SIH26106_MS_REDIRECT_URI"] = _r.strip().rstrip("/")
+                                        os.environ["SIH26106_MS_REDIRECT_URI"] = _r.strip()
 
                 with _b3:
                     with st.container(border=True, key="auth_yandex_box"):
