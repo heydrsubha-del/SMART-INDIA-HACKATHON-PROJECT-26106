@@ -64,6 +64,7 @@ MAX_DECODED_BYTES = _limit("MAX_DECODED_BYTES", 4 * 1024 * 1024, 16 * 1024 * 102
 MAX_TOTAL_DECODED = _limit("MAX_TOTAL_DECODED", 16 * 1024 * 1024, 64 * 1024 * 1024)
 MAX_DEPTH = _limit("MAX_DEPTH", 3, 5)                      # nested Base64 layers
 MAX_FINDINGS = _limit("MAX_FINDINGS", 100, 500)
+NONB64_DECODE_CHARS = 200000                              # non-Base64 data: URI payload characters decoded (fixed cap)
 MIN_B64_CHARS = _limit("MIN_B64_CHARS", 128, 4096)
 MAX_HITS = 20                                              # hits kept per pattern per context
 EXCERPT = 120
@@ -476,14 +477,20 @@ def _inspect_source(src, budget, findings, stats):
         is_b64 = ";base64" in params
         benign = mime.startswith(_BENIGN_PREFIX)
         stats["data_uris"] += 1
-        d, raw_bytes = None, None
+        d, raw_bytes, partial = None, None, None
         if is_b64 and payload:
             d = _decode_layers(payload, budget)
             raw_bytes = d.get("_data")
         elif payload and not is_b64:
             try:
-                raw_bytes = unquote_to_bytes(payload[:200000])[:MAX_DECODED_BYTES]
-                d = {"status": "ok", "layers": 0, "decoded_length": len(raw_bytes), "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                cut = min(len(payload), NONB64_DECODE_CHARS)
+                if len(payload) > cut:
+                    while cut > 0 and "%" in payload[max(0, cut - 2):cut]:     # never split a %XX escape
+                        cut -= 1
+                    partial = {"payload_chars_total": len(payload), "payload_chars_decoded": cut}
+                    budget.note("data_uri_decode_truncated")
+                raw_bytes = unquote_to_bytes(payload[:cut])[:MAX_DECODED_BYTES]
+                d = {"status": "truncated" if partial else "ok", "layers": 0, "decoded_length": len(raw_bytes), "sha256": hashlib.sha256(raw_bytes).hexdigest(),
                      "signature": signature_of(raw_bytes), "entropy": _entropy(raw_bytes), "printable_ratio": _printable_ratio(raw_bytes), "decoded_kind": None, "_data": raw_bytes}
             except Exception:
                 d = None
@@ -523,11 +530,15 @@ def _inspect_source(src, budget, findings, stats):
             score += 0.1
         derived = {k: (d or {}).get(k) for k in ("decoded_length", "sha256", "signature", "layers", "entropy", "printable_ratio", "decoded_kind")} if d else {}
         derived["decode_status"] = (d or {}).get("status", "not_decoded")
+        if partial:
+            derived.update(partial, decoded_partial=True, hash_scope="decoded_prefix_only")
+            why += " Only the first %d of %d payload characters were decoded; the remainder was NOT inspected." % (partial["payload_chars_decoded"], partial["payload_chars_total"])
         observed = {"data_uri_mime": mime, "data_uri_params": _safe(params, 60), "base64": is_b64, "encoded_length": len(payload), "html_attribute": attr or None,
                     "excerpt": "data:%s%s,%s" % (mime, params, _b64_excerpt(payload))}
         findings.append(_mk("data_uri", "mime_" + mime.replace("/", "_")[:40], src, {"element": elem, "kind": "html_attribute" if attr else "text", "char_start": m.start(),
                             "char_end": pend, "line": S.line(m.start())}, m.start(), pend, observed, derived, sev, score, ind, why, concl, ("data", src["id"], m.start()),
-                            ["Decoded bytes were hashed and matched against a signature list only; nothing was extracted, rendered or opened."]))
+                            ["Decoded bytes were hashed and matched against a signature list only; nothing was extracted, rendered or opened."]
+                           + (["Incomplete: only a prefix of the data: URI payload was decoded; the SHA-256 and signature describe that prefix, not the whole payload."] if partial else [])))
         if d and d.get("sha256"):
             payload_by_off.append((m.start(), pend, d))
     stats["data_uri_spans"][src["id"]] = len(dspans)

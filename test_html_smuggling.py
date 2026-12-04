@@ -143,6 +143,48 @@ class DataUriTests(unittest.TestCase):
         self.assertIn("data_uri", cats(res))
 
 
+class DataUriTruncationTests(unittest.TestCase):
+    def _res(self, n):
+        body = "<a href=\"data:text/html,%s\">x</a>" % ("<script>atob(1)</script>" + "A" * n)
+        return HS.analyze(raw=eml(body))
+
+    def test_below_cap_is_complete(self):
+        res = self._res(1000)
+        f = [x for x in res["findings"] if x["category"] == "data_uri"][0]
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse(res["incomplete"])
+        self.assertNotIn("data_uri_decode_truncated", res["limits_hit"])
+        self.assertEqual(f["derived"]["decode_status"], "ok")
+        self.assertNotIn("decoded_partial", f["derived"])
+
+    def test_at_cap_is_complete(self):
+        n = HS.NONB64_DECODE_CHARS - len("<script>atob(1)</script>")
+        res = self._res(n)
+        self.assertFalse(res["incomplete"])
+
+    def test_above_cap_is_partial_and_disclosed(self):
+        res = self._res(300000)
+        f = [x for x in res["findings"] if x["category"] == "data_uri"][0]
+        self.assertEqual(res["status"], "partial")
+        self.assertTrue(res["incomplete"])
+        self.assertIn("data_uri_decode_truncated", res["limits_hit"])
+        self.assertEqual(f["derived"]["decode_status"], "truncated")
+        self.assertTrue(f["derived"]["decoded_partial"])
+        self.assertEqual(f["derived"]["decoded_length"], HS.NONB64_DECODE_CHARS)
+        self.assertGreater(f["derived"]["payload_chars_total"], f["derived"]["payload_chars_decoded"])
+        self.assertEqual(f["derived"]["hash_scope"], "decoded_prefix_only")
+        self.assertIn("NOT inspected", f["explanation"])
+        self.assertTrue(any("prefix" in x for x in f["limitations"]))
+
+    def test_truncation_reaches_report_and_evidence(self):
+        import investigation_agent as ia
+        res = self._res(300000)
+        md = "\n".join(report.html_smuggling_md({"html_smuggling": res}))
+        self.assertIn("Incomplete analysis", md)
+        reg, fnd = ia.build_scan_evidence({"scan_id": ia.scan_id_for(b"x"), "html_smuggling": res})
+        self.assertTrue([f for f in fnd if f["kind"] == "uncertain" and "incomplete" in f["statement"]])
+
+
 class RobustnessTests(unittest.TestCase):
     def test_benign_and_empty(self):
         self.assertEqual(HS.analyze(raw=eml("<html><body><p>Hello</p></body></html>"))["findings"], [])
