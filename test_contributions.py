@@ -289,6 +289,18 @@ class ScoringAndVerifiedOnly(Base):
         with mock.patch.object(CC.requests, "post") as post:
             on = self.run_scan()
         post.assert_not_called()                                    # scanning never submits anything
+        # QR analysis and entity-graph evidence include per-run wall-clock times.
+        # Compare all scan output while excluding only those nondeterministic fields.
+        for result in (off, on):
+            qr = dict(result.get("qr_phishing", {}))
+            qr.pop("analyzed_utc", None)
+            result["qr_phishing"] = qr
+            graph = dict(result.get("entity_graph", {}))
+            edges = [dict(edge) for edge in graph.get("edges", [])]
+            for edge in edges:
+                edge.pop("observed_at", None)
+            graph["edges"] = edges
+            result["entity_graph"] = graph
         self.assertEqual(on, off)
 
     def test_scoring_modules_do_not_depend_on_contributions(self):
