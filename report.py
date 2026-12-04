@@ -240,9 +240,19 @@ def tracking_infra(host):
     return ""
 
 
+# user-info (username[:password]) in the authority of any scheme://... URL: everything between '://' and the last '@' before the first / ? #
+_URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s`|<>\"]*@")
+
+
+def redact_url_credentials(text):
+    """Hide URL usernames and passwords (hostname and everything after '@' are kept). Pure and idempotent."""
+    return _URL_CREDENTIALS.sub(r"\1[redacted]@", str(text or ""))
+
+
 def redact_url(u):
-    """Presentation copy of a URL: query values and long opaque path tokens are hidden. The original stays in the evidence."""
-    t = re.sub(r"([?&][^=&#\s]*)=[^&#\s]*", r"\1=[redacted]", str(u or ""))
+    """Presentation copy of a URL: username/password, query values and long opaque path tokens are hidden. The original stays in the evidence."""
+    t = redact_url_credentials(u)
+    t = re.sub(r"([?&][^=&#\s]*)=[^&#\s]*", r"\1=[redacted]", t)
     return re.sub(r"(?<=/)[A-Za-z0-9_\-]{24,}(?=[/?#]|$)", "[token]", t)
 
 
@@ -274,6 +284,7 @@ def redact_md(md, results=None):
     rs = results if isinstance(results, (list, tuple)) else [results]
     for a in sorted(recipients_of(*rs), key=len, reverse=True):
         md = md.replace(a, mask_recipient(a))
+    md = redact_url_credentials(md)             # first, over the whole text, so a password containing ) ' or similar cannot end the URL match early
     return _URL_IN_TEXT.sub(lambda m: redact_url(m.group(0)), md)
 
 

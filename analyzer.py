@@ -54,6 +54,11 @@ def analyze_email(raw, name="uploaded", pipe=None):
     ml_prob, ml_label, top_terms = predict(pipe, parsed["full_text"])
     headers = header_analysis.analyze(parsed)
     iocs = ioc_extract.extract(parsed)
+    # SCORING PATH (traced): decoded QR web URL -> merge_into_iocs() -> iocs["urls"] (risk = existing _judge_url risk, raised only by
+    # structural QR evidence) -> iocs["url_score"] = max risk -> memory_url_risk below (also raised, never lowered, by stored
+    # reputation) -> risk.score(url_risk=...) with the existing "suspicious_url" weight. There is no separate QR score. A clean QR URL has
+    # risk 0 and adds nothing; message-context indicators alone never reach iocs; non-URL payloads (e.g. javascript:) are evidence
+    # only and do not enter the score.
     # Phase 8.2: QR codes in images/attachments. Decoded web URLs are merged into iocs["urls"] (source "qr code") so threat memory,
     # URL scoring, Attack DNA, Entity Graph, Retro-Hunt and the agent use them through their existing interfaces. Fail-soft: a QR
     # problem is recorded in result["qr_phishing"] and never stops the scan; with no images the call changes nothing.

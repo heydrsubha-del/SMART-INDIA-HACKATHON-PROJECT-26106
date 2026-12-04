@@ -36,3 +36,10 @@ client_secret*.json
 *.apps.googleusercontent.com.json
 supabase/.temp/
 security_audit_inputs/
+
+# --- Supabase CLI / dotenvx
+.branches
+.temp
+.env.keys
+.env.local
+.env.*.local

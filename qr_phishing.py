@@ -40,31 +40,57 @@ ENGINE_VERSION = "8.2.0"
 SOURCE_MODULE = "qr_phishing"
 
 
-def _env_int(name, default, lo=1):
-    try:
-        return max(lo, int(os.environ.get(name, default)))
-    except (TypeError, ValueError):
-        return default
+_LIMITS = {}              # name -> {default, ceiling, effective}; documents what is really in force
+LIMIT_ADJUSTMENTS = []    # environment values that were rejected or clamped
+
+
+def _limit(name, default, ceiling):
+    """Resource limit from the environment, ALWAYS within [1, ceiling]. A missing value gives the default; a non-integer or a value
+    below 1 is rejected (default used); a value above the absolute ceiling is clamped to it. Rejections are recorded and reported."""
+    effective = default
+    raw = os.environ.get(name)
+    if raw is not None and str(raw).strip() != "":
+        txt = str(raw).strip()[:40]
+        try:
+            v = int(txt)
+        except ValueError:
+            LIMIT_ADJUSTMENTS.append({"variable": name, "requested": txt, "effective": default, "reason": "not an integer; default used"})
+        else:
+            if v < 1:
+                LIMIT_ADJUSTMENTS.append({"variable": name, "requested": txt, "effective": default, "reason": "must be at least 1; default used"})
+            elif v > ceiling:
+                effective = ceiling
+                LIMIT_ADJUSTMENTS.append({"variable": name, "requested": txt, "effective": ceiling, "reason": "above the absolute ceiling; clamped"})
+            else:
+                effective = v
+    _LIMITS[name] = {"default": default, "ceiling": ceiling, "effective": effective}
+    return effective
+
+
+def effective_limits():
+    """The limits actually in force (after ceilings), their defaults/ceilings, and any rejected or clamped overrides."""
+    return {"limits": {k: dict(v) for k, v in _LIMITS.items()}, "adjustments": list(LIMIT_ADJUSTMENTS)}
 
 
 # ---------------------------------------------------------------- limits (override via env; all are hard ceilings)
-MAX_IMAGES = _env_int("SIH26106_QR_MAX_IMAGES", 20)                    # distinct images examined per email
-MAX_IMAGE_BYTES = _env_int("SIH26106_QR_MAX_IMAGE_BYTES", 5 * 1024 * 1024)
-MAX_IMAGE_PIXELS = _env_int("SIH26106_QR_MAX_IMAGE_PIXELS", 12_000_000)
-MAX_IMAGE_SIDE = _env_int("SIH26106_QR_MAX_IMAGE_SIDE", 8000)
-MAX_QR_PER_IMAGE = _env_int("SIH26106_QR_MAX_PER_IMAGE", 8)
-MAX_QR_TOTAL = _env_int("SIH26106_QR_MAX_TOTAL", 30)
-MAX_ARCHIVES = _env_int("SIH26106_QR_MAX_ARCHIVES", 5)
-MAX_ARCHIVE_ENTRIES = _env_int("SIH26106_QR_MAX_ARCHIVE_ENTRIES", 200)  # directory entries inspected per archive
-MAX_ARCHIVE_MEMBER_BYTES = _env_int("SIH26106_QR_MAX_ARCHIVE_MEMBER_BYTES", 5 * 1024 * 1024)
-MAX_ARCHIVE_TOTAL_BYTES = _env_int("SIH26106_QR_MAX_ARCHIVE_TOTAL_BYTES", 20 * 1024 * 1024)
-MAX_ARCHIVE_RATIO = _env_int("SIH26106_QR_MAX_ARCHIVE_RATIO", 100)      # uncompressed/compressed, per member
-MAX_ARCHIVE_BYTES = _env_int("SIH26106_QR_MAX_ARCHIVE_BYTES", 15 * 1024 * 1024)
-MAX_SECONDS = _env_int("SIH26106_QR_MAX_SECONDS", 20)                   # wall-clock budget for all decoding of one email
+MAX_IMAGES = _limit("SIH26106_QR_MAX_IMAGES", 20, 50)                    # distinct images examined per email
+MAX_IMAGE_BYTES = _limit("SIH26106_QR_MAX_IMAGE_BYTES", 5 * 1024 * 1024, 10 * 1024 * 1024)
+MAX_IMAGE_PIXELS = _limit("SIH26106_QR_MAX_IMAGE_PIXELS", 12_000_000, 25_000_000)
+MAX_IMAGE_SIDE = _limit("SIH26106_QR_MAX_IMAGE_SIDE", 8000, 12000)
+MAX_QR_PER_IMAGE = _limit("SIH26106_QR_MAX_PER_IMAGE", 8, 16)
+MAX_QR_TOTAL = _limit("SIH26106_QR_MAX_TOTAL", 30, 100)
+MAX_ARCHIVES = _limit("SIH26106_QR_MAX_ARCHIVES", 5, 10)
+MAX_ARCHIVE_ENTRIES = _limit("SIH26106_QR_MAX_ARCHIVE_ENTRIES", 200, 1000)  # directory entries inspected per archive
+MAX_ARCHIVE_MEMBER_BYTES = _limit("SIH26106_QR_MAX_ARCHIVE_MEMBER_BYTES", 5 * 1024 * 1024, 10 * 1024 * 1024)
+MAX_ARCHIVE_TOTAL_BYTES = _limit("SIH26106_QR_MAX_ARCHIVE_TOTAL_BYTES", 20 * 1024 * 1024, 50 * 1024 * 1024)
+MAX_ARCHIVE_RATIO = _limit("SIH26106_QR_MAX_ARCHIVE_RATIO", 100, 200)      # uncompressed/compressed, per member
+MAX_ARCHIVE_BYTES = _limit("SIH26106_QR_MAX_ARCHIVE_BYTES", 15 * 1024 * 1024, 25 * 1024 * 1024)
+MAX_SECONDS = _limit("SIH26106_QR_MAX_SECONDS", 20, 60)                   # wall-clock budget for all decoding of one email
 MAX_PAYLOAD_CHARS = 2048
 MAX_URL_CHARS = 2048
 MAX_HTML_DATA_URIS = 20
-MAX_MIME_PARTS = _env_int("SIH26106_MAX_MIME_PARTS", 200)
+MAX_MIME_PARTS = _limit("SIH26106_MAX_MIME_PARTS", 200, 500)
+MAX_HTML_CHARS = _limit("SIH26106_QR_MAX_HTML_CHARS", 2_000_000, 8_000_000)
 MAX_REDIRECT_URLS = 3
 MAX_FINDINGS_IN_REPORT = 25
 
@@ -108,47 +134,66 @@ def _safe_text(value, n=500):
 
 
 # ====================================================================== optional dependencies
-_DEPS = None
+_CACHE = {}
+
+
+def pyzbar_allowed():
+    """The pyzbar fallback is OFF unless SIH26106_QR_ALLOW_PYZBAR is set to 1/true/yes/on."""
+    return os.environ.get("SIH26106_QR_ALLOW_PYZBAR", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _import(name):
+    """Import ONE optional package on first use and cache the outcome (including 'not available'). Any import problem -- including a
+    missing system library -- just means 'not available'. Nothing is imported at module load or for an email without images."""
+    if name == "pyzbar" and not pyzbar_allowed():
+        return None                              # not opted in: never imported, and nothing cached so a later opt-in still works
+    if name in _CACHE:
+        return _CACHE[name]
+    mod = None
+    try:
+        if name == "PIL":
+            from PIL import Image as mod
+        elif name == "ImageOps":
+            from PIL import ImageOps as mod
+        elif name == "np":
+            import numpy as mod
+        elif name == "cv2":
+            import cv2 as mod
+        elif name == "pyzbar":
+            # Importing pyzbar looks for the native zbar library; Python's library discovery can then start system utilities
+            # (e.g. "ldconfig -p", gcc, ld). So this import is OPT-IN (SIH26106_QR_ALLOW_PYZBAR) and only a fallback when OpenCV
+            # cannot be used; without the opt-in it is never imported.
+            if pyzbar_allowed():
+                from pyzbar import pyzbar as mod
+    except Exception:
+        mod = None
+    _CACHE[name] = mod
+    return mod
+
+
+class _LazyDeps:
+    """Mapping-style access that imports on first use: d["cv2"] imports OpenCV only when something asks for it."""
+
+    def __getitem__(self, name):
+        return _import(name)
+
+
+_LAZY = _LazyDeps()
 
 
 def _deps():
-    """Import optional packages once. Any import problem (including a missing system library) just means 'not available'."""
-    global _DEPS
-    if _DEPS is not None:
-        return _DEPS
-    d = {"PIL": None, "ImageOps": None, "cv2": None, "np": None, "pyzbar": None}
-    try:
-        from PIL import Image, ImageOps
-        d["PIL"], d["ImageOps"] = Image, ImageOps
-    except Exception:
-        pass
-    try:
-        import numpy
-        d["np"] = numpy
-    except Exception:
-        pass
-    try:
-        import cv2
-        d["cv2"] = cv2
-    except Exception:
-        pass
-    try:
-        from pyzbar import pyzbar
-        d["pyzbar"] = pyzbar
-    except Exception:
-        pass
-    _DEPS = d
-    return d
+    return _LAZY
 
 
 def decoder_status():
-    """What this installation can do. 'available' needs Pillow AND at least one decoder."""
+    """What this installation can do. 'available' needs Pillow AND one decoder. OpenCV (+NumPy) is preferred; pyzbar is imported and
+    listed ONLY when OpenCV cannot be used AND SIH26106_QR_ALLOW_PYZBAR is enabled (see _import). Called only when an email actually contains an image to examine."""
     d = _deps()
     backends = []
-    if d["pyzbar"] is not None:
-        backends.append("pyzbar")
     if d["cv2"] is not None and d["np"] is not None:
         backends.append("opencv")
+    elif pyzbar_allowed() and d["pyzbar"] is not None:       # opt-in fallback only; never imported otherwise
+        backends.append("pyzbar")
     return {"available": bool(d["PIL"] is not None and backends), "pillow": d["PIL"] is not None,
             "backends": backends, "numpy": d["np"] is not None}
 
@@ -175,14 +220,23 @@ def _sniff_format(data):
     return None
 
 
-def _walk(msg):
+def _hit(state, code, detail):
+    """Record a structured 'this examination was incomplete' limitation (de-duplicated). Any entry makes the result 'partial'."""
+    entry = {"code": code, "detail": detail}
+    if entry not in state["limits_hit"]:
+        state["limits_hit"].append(entry)
+
+
+def _walk(msg, state):
+    """MIME parts, capped at MAX_MIME_PARTS. Reaching the cap WITH more parts remaining is recorded, never silent."""
     try:
         for n, part in enumerate(msg.walk()):
             if n >= MAX_MIME_PARTS:
+                _hit(state, "mime_parts_limit", "The MIME part limit (%d) was reached; the remaining parts were not examined and may contain images." % MAX_MIME_PARTS)
                 return
             yield part
-    except Exception:
-        return
+    except Exception as exc:
+        _hit(state, "mime_walk_failed", "Walking the MIME structure stopped early (%s); later parts were not examined." % type(exc).__name__)
 
 
 _IMG_DATA_URI = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*["']data:image/(?:png|jpe?g|gif|bmp|webp);base64,([A-Za-z0-9+/=\s]{16,})["']""", re.I)
@@ -194,7 +248,9 @@ def _html_images(content, notes, state):
     remote http(s) images are NEVER fetched -- they are counted and disclosed."""
     import base64
     out, cids = [], set()
-    text = content[:1_000_000]
+    if len(content) > MAX_HTML_CHARS:
+        _hit(state, "html_truncated", "An HTML part has %d characters; only the first %d were scanned, so inline data: images after that point were NOT examined." % (len(content), MAX_HTML_CHARS))
+    text = content[:MAX_HTML_CHARS]
     for m in _IMG_SRC.finditer(text):
         src = m.group(1)
         low = src.lower()
@@ -204,7 +260,7 @@ def _html_images(content, notes, state):
             state["remote_images"] += 1
     for n, m in enumerate(_IMG_DATA_URI.finditer(text)):
         if n >= MAX_HTML_DATA_URIS:
-            notes.append("More than %d inline data: images in the HTML; the rest were not examined." % MAX_HTML_DATA_URIS)
+            _hit(state, "html_data_uri_limit", "More than %d inline data: images in the HTML; the rest were not examined." % MAX_HTML_DATA_URIS)
             break
         b64 = re.sub(r"\s+", "", m.group(1))
         if len(b64) * 3 // 4 > MAX_IMAGE_BYTES:
@@ -225,6 +281,7 @@ def _archive_images(data, name, notes, state):
     out = []
     if len(data) > MAX_ARCHIVE_BYTES:
         state["skipped"].append({"name": _safe_text(name, 120), "reason": "archive_too_large"})
+        _hit(state, "archive_too_large", "Archive '%s' exceeds the size limit and was not opened." % _safe_text(name, 80))
         return out
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
@@ -235,7 +292,7 @@ def _archive_images(data, name, notes, state):
     try:
         infos = zf.infolist()
         if len(infos) > MAX_ARCHIVE_ENTRIES:
-            notes.append("Archive '%s' has %d entries; only the first %d were inspected." % (_safe_text(name, 80), len(infos), MAX_ARCHIVE_ENTRIES))
+            _hit(state, "archive_entry_limit", "Archive '%s' has %d entries; only the first %d were inspected." % (_safe_text(name, 80), len(infos), MAX_ARCHIVE_ENTRIES))
         for info in infos[:MAX_ARCHIVE_ENTRIES]:
             member = info.filename
             if info.is_dir() or not _is_image_name(member):
@@ -252,7 +309,7 @@ def _archive_images(data, name, notes, state):
                 state["skipped"].append({"name": _safe_text(member, 120), "reason": "suspicious_compression_ratio"})
                 continue
             if total + info.file_size > MAX_ARCHIVE_TOTAL_BYTES:
-                notes.append("Archive '%s': total extracted-size limit reached; remaining images were not examined." % _safe_text(name, 80))
+                _hit(state, "archive_size_limit", "Archive '%s': total extracted-size limit reached; remaining images were not examined." % _safe_text(name, 80))
                 break
             try:
                 with zf.open(info) as fh:
@@ -279,12 +336,12 @@ def collect_images(raw=None, parsed=None):
     notes = []
     if isinstance(raw, str):
         raw = raw.encode("utf-8", errors="replace")
-    state = {"remote_images": 0, "skipped": [], "nested_archives": 0, "archives_seen": 0}
+    state = {"remote_images": 0, "skipped": [], "nested_archives": 0, "archives_seen": 0, "limits_hit": []}
     sources, html_cids = [], set()
     try:
         if isinstance(raw, (bytes, bytearray, memoryview)) and raw:
             msg = message_from_bytes(bytes(raw), policy=policy.default)
-            for part in _walk(msg):
+            for part in _walk(msg, state):
                 try:
                     if part.is_multipart():
                         continue
@@ -309,7 +366,7 @@ def collect_images(raw=None, parsed=None):
                     if is_archive and not is_image:
                         state["archives_seen"] += 1
                         if state["archives_seen"] > MAX_ARCHIVES:
-                            notes.append("More than %d archives; the rest were not examined." % MAX_ARCHIVES)
+                            _hit(state, "archive_count_limit", "More than %d archives; the rest were not examined." % MAX_ARCHIVES)
                             continue
                         sources.extend(_archive_images(payload, fname or "(unnamed archive)", notes, state))
                     else:
@@ -319,6 +376,7 @@ def collect_images(raw=None, parsed=None):
                         via = "attachment" if (fname and "attachment" in str(part.get("Content-Disposition") or "").lower()) else "inline_image"
                         sources.append(_mk_source(fname or cid or "(unnamed image)", payload, via, content_id=cid))
                 except Exception:
+                    _hit(state, "mime_part_unreadable", "At least one MIME part could not be processed and was skipped.")
                     continue
         elif isinstance(parsed, dict):
             for att in parsed.get("attachments") or []:
@@ -338,9 +396,11 @@ def collect_images(raw=None, parsed=None):
                     state["archives_seen"] += 1
                     if state["archives_seen"] <= MAX_ARCHIVES:
                         sources.extend(_archive_images(bytes(data), name, notes, state))
-            notes.append("Original message bytes were not available: inline images without a filename and HTML data: images could not be examined.")
+                    else:
+                        _hit(state, "archive_count_limit", "More than %d archives; the rest were not examined." % MAX_ARCHIVES)
+            _hit(state, "raw_message_unavailable", "Original message bytes were not available: inline images without a filename and HTML data: images could not be examined.")
     except Exception as exc:
-        notes.append("Image collection stopped early (%s)." % type(exc).__name__)
+        _hit(state, "collection_failed", "Image collection stopped early (%s)." % type(exc).__name__)
     for s in sources:
         if s["content_id"] and s["content_id"].lower() in html_cids:
             s["referenced_in_html"] = True
@@ -721,8 +781,8 @@ def analyze_url(candidate_url, context=None):
         add("obfuscated_ip", "Host is an IPv4 address written in an obfuscated form (%s -> %s)" % (_safe_text(host, 40), facts["obfuscated_ip"]), 0.85,
             "structural (decimal/hex/octal host)")
     if facts.get("userinfo"):
-        add("userinfo_deception", "URL has a user-info part before '@' ('%s'), a common way to make the visible text look like a trusted site" %
-            facts.get("userinfo_text", ""), 0.8, "structural (authority contains '@')")
+        add("userinfo_deception", "URL has a user-info part before '@'%s; this is a common way to make the visible text look like a trusted site (credentials withheld)" %
+            (" that resembles a domain name" if "." in facts.get("userinfo_text", "") else ""), 0.8, "structural (authority contains '@')")
     if facts.get("mixed_script_label"):
         add("mixed_script_host", "A host label mixes writing systems ('%s'), typical of homoglyph domains" % facts["mixed_script_label"], 0.8,
             "structural (Unicode script analysis)")
@@ -905,11 +965,11 @@ def _trace_redirects(findings, requested):
 
 # ====================================================================== main entry points
 def _empty(status, **extra):
-    base = {"version": ENGINE_VERSION, "status": status, "analyzed_utc": _utc(), "decoder": decoder_status(), "sources_examined": 0,
+    base = {"version": ENGINE_VERSION, "status": status, "analyzed_utc": _utc(), "decoder": {"available": None, "pillow": None, "backends": [], "numpy": None, "probed": False},
+            "sources_examined": 0,
             "images_decoded": 0, "images_skipped": [], "duplicates_skipped": 0, "qr_codes": 0, "undecodable_regions": 0, "findings": [],
             "email_indicators": [], "url_risk": 0.0, "limitations": [], "redirect_analysis": {"enabled": False, "reason": "not run", "traces": []},
-            "limits": {"images": MAX_IMAGES, "image_bytes": MAX_IMAGE_BYTES, "image_pixels": MAX_IMAGE_PIXELS, "qr_per_image": MAX_QR_PER_IMAGE,
-                       "qr_total": MAX_QR_TOTAL, "seconds": MAX_SECONDS}}
+            "limits": effective_limits()}
     base.update(extra)
     return base
 
@@ -935,21 +995,23 @@ def analyze(raw=None, parsed=None, iocs=None, redirects=None):
 
 def _analyze(raw, parsed, iocs, redirects):
     sources, notes, state = collect_images(raw, parsed)
-    if not sources and not state["skipped"]:
+    if not sources and not state["skipped"] and not state["limits_hit"]:
         r = _empty("not_applicable")
         r["limitations"] = _limitations(notes)
         return r
     result = _empty("ok", sources_examined=len(sources))
     result["images_skipped"] = list(state["skipped"])[:50]
-    st = decoder_status()
-    if not st["available"]:
+    st = decoder_status()                       # first (and only) place optional decoders are probed: an image or archive was found
+    result["decoder"] = dict(st, probed=True)
+    if not st["available"] and (sources or state["skipped"]):
         missing = []
         if not st["pillow"]:
             missing.append("Pillow")
         if not st["backends"]:
             missing.append("a QR decoder (opencv-python-headless or pyzbar)")
         result["status"] = "unavailable"
-        result["limitations"] = _limitations(notes + ["%d image(s) could not be checked for QR codes because %s is not installed. This is a gap, not a clean result." %
+        result["incomplete"] = list(state["limits_hit"])
+        result["limitations"] = _limitations(notes + [h["detail"] for h in state["limits_hit"]] + ["%d image(s) could not be checked for QR codes because %s is not installed. This is a gap, not a clean result." %
                                                       (len(sources), " and ".join(missing))])
         return result
     deadline = time.monotonic() + MAX_SECONDS
@@ -999,6 +1061,10 @@ def _analyze(raw, parsed, iocs, redirects):
                 partial = True
                 break
             findings.append(_finding(len(findings) + 1, src, info, digest, qn, code, seen_hash[digest]))
+    result["incomplete"] = list(state["limits_hit"])
+    if state["limits_hit"]:
+        partial = True
+        notes.extend(h["detail"] for h in state["limits_hit"])
     result["images_decoded"] = decoded_images
     result["qr_codes"] = len(findings)
     result["undecodable_regions"] = undecoded_total
@@ -1014,7 +1080,7 @@ def _analyze(raw, parsed, iocs, redirects):
     for f in findings:
         _finalize(f)
     result["findings"] = findings
-    result["url_risk"] = round(max([f["derived"]["url_risk"] for f in findings if f["inferred"]["assessment"] != "not_a_url"] + [0.0]), 2)
+    result["url_risk"] = round(max([f["derived"]["score_risk"] for f in findings if f["inferred"]["assessment"] != "not_a_url"] + [0.0]), 2)
     if partial:
         result["status"] = "partial"
         notes.append("A configured limit or the time budget was reached, so not every image was examined.")
@@ -1084,6 +1150,10 @@ def _finalize(f):
     if context and structural >= 0.3:
         risk = min(0.95, max(risk, structural + 0.1))
     d["url_risk"] = round(risk if kind in ("url", "url_no_scheme", "embedded_url") else d["url_risk"], 2)
+    # Value that may feed the existing URL score: structural evidence only. Message-context indicators raise it only when structural
+    # evidence of at least 0.3 already exists; context alone never moves the score.
+    d["score_risk"] = d["url_risk"] if (kind in ("url", "url_no_scheme", "embedded_url") and structural >= 0.3) else round(
+        structural if kind in ("url", "url_no_scheme", "embedded_url") else 0.0, 2)
     eff = round(risk, 2)
     ioc_hit = any(m["malicious_match"] for m in d["ioc_matches"])
     redirect_ok = bool(d.get("redirect"))
@@ -1106,46 +1176,100 @@ def _finalize(f):
 
 
 # ====================================================================== integration with ioc_extract output
+def _unit_or_none(value):
+    """A finite number in [0, 1] as float, else None (booleans, strings, NaN, inf and out-of-range values are malformed)."""
+    if isinstance(value, (bool, str, bytes, bytearray)) or value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if (v == v and 0.0 <= v <= 1.0) else None
+
+
+def _add_qr_refs(entry, evidence_id):
+    """Record which QR findings reference this URL entry. 'also_in_qr' keeps the FIRST id (older readers); 'qr_evidence_ids' keeps all."""
+    ids = entry.get("qr_evidence_ids")
+    if not isinstance(ids, list):
+        ids = []
+    if evidence_id not in ids:
+        ids.append(evidence_id)
+    entry["qr_evidence_ids"] = ids
+    entry.setdefault("also_in_qr", ids[0])
+
+
 def merge_into_iocs(iocs, qr):
-    """Add decoded web URLs to result['iocs'] so every downstream consumer (threat memory, Attack DNA, Entity Graph, Retro-Hunt,
-    Investigation Agent, reports) sees them through the interface it already reads. Pure on `qr`; mutates `iocs` additively.
-    Existing entries are never changed except an 'also_in_qr' annotation; nothing is added when no QR URL exists. Never raises."""
+    """Make decoded web URLs visible to every consumer of result['iocs'] (threat memory, URL score, Attack DNA, Entity Graph,
+    Retro-Hunt, Investigation Agent, reports). Mutates `iocs` in place and never raises.
+
+    For each QR URL finding (finding['derived']['score_risk'] = existing URL risk + structural QR evidence, never message-context alone):
+      * URL not yet in iocs['urls']  -> one new entry (source 'qr code').
+      * URL already present (body link, or an earlier QR code with the same URL) -> NO second entry. The existing entry keeps its
+        url/source/flags/evidence; its risk becomes max(existing, QR score) (never lower), QR indicator labels are added to its flags
+        without duplicates, 'suspicious' is recalculated (never cleared), and every QR evidence id is kept in 'qr_evidence_ids'.
+    Malformed QR scores (not finite / outside 0..1) add no risk. A malformed EXISTING risk is left untouched so the analyzer still
+    records and reviews it. After merging, suspicious_urls, url_score (max, never lowered), domains, ips and counts are recomputed.
+    The analyzer's threat-memory loop runs afterwards on the same entry objects, so the updated risk is what gets remembered."""
     try:
         if not isinstance(iocs, dict) or not isinstance(qr, dict):
             return iocs
         urls = iocs.get("urls")
         if not isinstance(urls, list):
             return iocs
-        known = {str(u.get("url", "")).lower(): u for u in urls if isinstance(u, dict)}
-        added = []
+        known = {}
+        for u in urls:
+            if isinstance(u, dict) and isinstance(u.get("url"), str):
+                known.setdefault(u["url"].strip().lower(), u)
+        added, touched = [], []
         for f in qr.get("findings") or []:
-            d = f.get("derived") or {}
-            if not d.get("url") or f.get("inferred", {}).get("assessment") == "not_a_url":
+            if not isinstance(f, dict):
                 continue
-            key = d["url"].lower()
-            if key in known:
-                known[key].setdefault("also_in_qr", f["evidence_id"])
+            d = f.get("derived") if isinstance(f.get("derived"), dict) else {}
+            eid = f.get("evidence_id")
+            if not d.get("url") or not eid or (f.get("inferred") or {}).get("assessment") == "not_a_url":
                 continue
-            entry = ioc_extract._judge_url(d["url"])
-            entry["risk"] = max(float(entry.get("risk") or 0.0), float(d.get("url_risk") or 0.0))
-            extra = [i["label"] for i in d.get("indicators", []) if i.get("weight", 0) > 0 and i["label"] not in entry["flags"]]
-            entry["flags"] = list(entry["flags"]) + extra
-            entry["suspicious"] = entry["risk"] >= 0.5
-            entry["source"] = "qr code"
-            entry["qr_evidence_id"] = f["evidence_id"]
-            known[key] = entry
-            added.append(entry)
-        if not added:
+            qr_score = _unit_or_none(d.get("score_risk"))
+            labels = [i["label"] for i in d.get("indicators", []) if isinstance(i, dict) and i.get("weight", 0) > 0 and i.get("label")]
+            key = d["url"].strip().lower()
+            entry = known.get(key)
+            if entry is None:
+                entry = ioc_extract._judge_url(d["url"])
+                base = _unit_or_none(entry.get("risk")) or 0.0
+                entry["risk"] = max(base, qr_score or 0.0)
+                entry["flags"] = list(entry.get("flags") or [])
+                entry["suspicious"] = entry["risk"] >= 0.5
+                entry["source"] = "qr code"
+                entry["qr_evidence_id"] = eid
+                known[key] = entry
+                added.append(entry)
+            else:
+                cur = _unit_or_none(entry.get("risk"))
+                if cur is not None and qr_score is not None and qr_score > cur:
+                    entry["risk"] = qr_score
+                if cur is not None and _unit_or_none(entry.get("risk")) is not None:
+                    entry["suspicious"] = bool(entry.get("suspicious")) or entry["risk"] >= 0.5
+            if isinstance(entry.get("flags"), list):
+                for lab in labels:
+                    if lab not in entry["flags"]:
+                        entry["flags"].append(lab)
+            _add_qr_refs(entry, eid)
+            if not any(entry is t for t in touched):
+                touched.append(entry)
+        if not touched:
             return iocs
         urls.extend(added)
         iocs["suspicious_urls"] = [u for u in urls if isinstance(u, dict) and u.get("suspicious")]
-        iocs["domains"] = sorted(set(iocs.get("domains") or []) | {u["registrable"] for u in added if u.get("registrable")})
-        iocs["ips"] = sorted(set(iocs.get("ips") or []) | ioc_extract._url_host_ips(added))
-        iocs["url_score"] = max([float(iocs.get("url_score") or 0.0)] + [u["risk"] for u in added])
-        iocs["qr_urls"] = len(added)
+        if added:
+            iocs["domains"] = sorted(set(iocs.get("domains") or []) | {u["registrable"] for u in added if u.get("registrable")})
+            iocs["ips"] = sorted(set(iocs.get("ips") or []) | ioc_extract._url_host_ips(added))
+        cur_score = _unit_or_none(iocs.get("url_score"))
+        if cur_score is not None or iocs.get("url_score") is None:
+            iocs["url_score"] = max([cur_score or 0.0] + [r for r in (_unit_or_none(t.get("risk")) for t in touched) if r is not None])
+        iocs["qr_urls"] = len(touched)                 # distinct URL entries linked to at least one QR code
+        iocs["qr_urls_added"] = len(added)             # of which created by the QR step (the rest were already in the message)
         counts = iocs.get("counts")
         if isinstance(counts, dict):
-            counts.update(urls=len(urls), suspicious=len(iocs["suspicious_urls"]), domains=len(iocs["domains"]), ips=len(iocs["ips"]))
+            counts.update(urls=len(urls), suspicious=len(iocs["suspicious_urls"]), domains=len(iocs.get("domains") or []), ips=len(iocs.get("ips") or []))
     except Exception:
         pass
     return iocs
