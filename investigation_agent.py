@@ -1394,7 +1394,8 @@ def build_scan_evidence(result):
         domain), so an entity-graph relationship can cite exactly the claim it rests on and never a neighbouring one. Same
         provenance as the combined 'sender identity' entry above (untrusted_claim). The address's local part is withheld;
         only its domain is recorded. Placed after the Phase 2 fingerprint section and BEFORE Phase 3 campaign intelligence (that
-        section must stay last: the register without it has to be an exact prefix of the register with it), so every Phase 0-2
+        section stays last among the Phase 0-8.3 sections: the register without it is an exact prefix of the register with it, apart from
+        Phase 8.4 attachment-forensics evidence, which is appended after it), so every Phase 0-2
         evidence id is unchanged; only campaign-intelligence ids move, by the number of claims recorded. Only claims that are
         actually present are recorded (a missing From domain is already an explicit 'missing' entry in s_identity)."""
         def dom(v):
@@ -1411,7 +1412,7 @@ def build_scan_evidence(result):
 
     def s_qr():
         """Phase 8.2: QR-code evidence. Emits NOTHING when the message had no image to examine, so existing registers keep their
-        ids; placed before campaign intelligence, which must stay last. Records host/domain and counts only (no URL path or query,
+        ids; placed before campaign intelligence (Phase 8.4 attachment-forensics evidence is appended after it). Records host/domain and counts only (no URL path or query,
         no decoded text); the full decoded content stays in result["qr_phishing"] for the report. Decoded content is untrusted."""
         q = r.get("qr_phishing")
         if not isinstance(q, dict) or q.get("status") in (None, "not_applicable"):
@@ -1497,11 +1498,50 @@ def build_scan_evidence(result):
                 fi("HTML smuggling heuristics flagged %s %s (%s); this is an indicator derived from static inspection, not a verdict" % (
                     clean(f.get("evidence_id"), 10), clean(f.get("category"), 24), clean(inf.get("assessment"), 40)), "suspicious", [j], severity=sev)
 
+    def s_attachment_forensics():
+        """Phase 8.4: attachment-forensics evidence. Emits NOTHING when there was no attachment, or when attachments were inspected completely
+        and produced no finding (existing ids stay stable). Records type names, hashes, sizes, classes and counts only: no filename path
+        components beyond the label, no content. Unsupported, skipped or truncated inspection always becomes an 'uncertain' finding."""
+        a = r.get("attachment_forensics")
+        if a is None:
+            return
+        if not isinstance(a, dict) or a.get("status") in ("failed", "error"):
+            i = ev("AF", "attachment_forensics", "direct_machine", "Attachment forensics failed%s" % (
+                " (%s)" % clean(a.get("error"), 40) if isinstance(a, dict) and a.get("error") else ""), "failed", "result.attachment_forensics")
+            fi("Attachments were not forensically inspected; the absence of a finding is not a clean result", "uncertain", [i])
+            return
+        st = a.get("status")
+        finds = [f for f in (a.get("findings") or []) if isinstance(f, dict)]
+        limits = [clean(x, 50) for x in (a.get("limits_hit") or [])][:6] if isinstance(a.get("limits_hit"), list) else []
+        n_att = a.get("attachments_examined") if isinstance(a.get("attachments_examined"), int) else 0
+        if st in (None, "not_applicable") or (st == "ok" and not finds):
+            return
+        i = ev("AF", "attachment_forensics", "direct_machine", "%d attachment(s) inspected statically, %d finding(s)%s" % (
+            n_att, len(finds), "; limits/gaps: " + ", ".join(limits) if limits else ""), "partial" if st == "partial" else "ok", "result.attachment_forensics",
+            meta={"attachments": n_att, "findings": len(finds), "limits": limits})
+        if st == "partial":
+            fi("Attachment inspection was incomplete or partly unsupported (%s); the absence of a finding is not a clean result" % (", ".join(limits) or "see attachment status"), "uncertain", [i])
+        for n, f in enumerate(finds[:15]):
+            at = f.get("attachment") if isinstance(f.get("attachment"), dict) else {}
+            d = f.get("derived") if isinstance(f.get("derived"), dict) else {}
+            sev, cls = clean(f.get("severity"), 10), clean(f.get("classification"), 24)
+            j = ev("AF", "attachment_forensics", "direct_machine", "%s/%s (%s) in %s, detected type %s, SHA-256 %s; severity %s" % (
+                clean(f.get("category"), 20), clean(f.get("subtype"), 40), cls, clean(at.get("filename"), 60), clean(at.get("detected_type"), 20),
+                clean(at.get("sha256"), 64) or "not computed", sev), "skipped" if cls == "unsupported_inspection" else "ok", "result.attachment_forensics.findings[%d]" % n,
+                confidence=clean(f.get("confidence"), 6), meta={"af_evidence_id": clean(f.get("evidence_id"), 10), "attachment_id": clean(at.get("attachment_id"), 10),
+                "category": clean(f.get("category"), 20), "classification": cls, "severity": sev, "sha256": clean(at.get("sha256"), 64), "size": at.get("size") if isinstance(at.get("size"), int) else None})
+            if cls == "unsupported_inspection":
+                fi("Attachment content for %s could not be inspected (%s); this is a gap, not a clean result" % (clean(at.get("filename"), 60), clean(f.get("subtype"), 40)), "uncertain", [j])
+            elif sev in ("critical", "high", "medium"):
+                fi("Attachment forensics flagged %s %s (%s) in %s; a static indicator, not a malware verdict" % (
+                    clean(f.get("evidence_id"), 10), clean(f.get("subtype"), 40), cls, clean(at.get("filename"), 60)), "suspicious", [j], severity=sev)
+
     for name, fn in (("ML", s_ml), ("authentication", s_auth), ("sender identity", s_identity), ("header anomalies", s_anomalies),
                      ("extortion", s_extortion), ("URLs and indicators", s_urls), ("geolocation", s_geo),
                      ("origin intelligence", s_origin_intel), ("community intelligence", s_community), ("risk inputs", s_inputs),
                      ("campaign fingerprint", s_campaign_dna), ("identity claims", s_identity_claims), ("QR phishing", s_qr),
-                     ("HTML smuggling", s_html_smuggling), ("campaign intelligence", s_campaign_intel)):
+                     ("HTML smuggling", s_html_smuggling),
+                     ("campaign intelligence", s_campaign_intel), ("attachment forensics", s_attachment_forensics)):
         section(name, fn)
     return reg, fnd
 

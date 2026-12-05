@@ -30,7 +30,7 @@ INVOICE = "Hello, attached is invoice 4411 for $3,000. Please pay within 7 days.
 SEXT = ("I have your private photos. Pay $3,000 in bitcoin to the wallet below within 48 hours or I will send them to all "
         "your contacts. Wallet: bc1qexampleexampleexampleexample (not a real address). " + MARK)
 NEW_KEYS = {"scan_id", "evidence_register", "scan_findings", "evidence_error", "origin_intel_status", "entity_graph", "operator_detection",
-            "qr_phishing", "html_smuggling"}  # qr_phishing/html_smuggling carry wall-clock timestamps; qr_phishing carries a wall-clock analyzed_utc, so it can never be byte-equal across two scans
+            "qr_phishing", "html_smuggling", "attachment_forensics"}  # qr_phishing/html_smuggling carry wall-clock timestamps; qr_phishing carries a wall-clock analyzed_utc, so it can never be byte-equal across two scans
 SID = ia.scan_id_for(b"fixture-scan")          # a valid scan id
 FOREIGN = ia.scan_id_for(b"another-scan")       # a valid id belonging to a different scan
 

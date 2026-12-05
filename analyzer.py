@@ -24,6 +24,7 @@ import header_analysis
 import ioc_extract
 import qr_phishing                              # Phase 8.2: QR phishing detection (optional decoders; fail-soft)
 import html_smuggling                           # Phase 8.3: HTML smuggling detection (static, dependency-free; fail-soft)
+import attachment_forensics                     # Phase 8.4: static attachment forensics (never executes or extracts; fail-soft)
 import community_intel
 import risk
 
@@ -74,6 +75,12 @@ def analyze_email(raw, name="uploaded", pipe=None):
         hs_result = html_smuggling.analyze(raw=raw, parsed=parsed)
     except Exception as exc:
         hs_result = html_smuggling.failure_result(type(exc).__name__)
+    # Phase 8.4: static attachment forensics over the already size-limited parsed attachments. Fail-soft and additive: a fault is an explicit
+    # "failed" result (never clean); nothing is executed, extracted to disk or fetched; no score weight or IOC is changed.
+    try:
+        af_result = attachment_forensics.analyze(raw=raw, parsed=parsed)
+    except Exception as exc:
+        af_result = attachment_forensics.failure_result(type(exc).__name__)
     # A detector fault or malformed output is an explicit ERROR result (-> manual review), never a clean one.
     try:
         extortion = extortion_detection.analyze(parsed.get("full_text", ""))
@@ -240,6 +247,7 @@ def analyze_email(raw, name="uploaded", pipe=None):
     if qr_result is not None:
         result["qr_phishing"] = qr_result
     result["html_smuggling"] = hs_result
+    result["attachment_forensics"] = af_result
     # Phase 1: additive, traceable evidence. Never alters a score or verdict and never breaks the scan.
     try:
         result["scan_id"] = investigation_agent.scan_id_for(raw)

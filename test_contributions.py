@@ -299,6 +299,10 @@ class ScoringAndVerifiedOnly(Base):
             hs.pop("analyzed_utc", None)
             hs["findings"] = [{k: v for k, v in f.items() if k != "observed_utc"} for f in hs.get("findings", []) if isinstance(f, dict)]
             result["html_smuggling"] = hs
+            af = dict(result.get("attachment_forensics", {}))   # Phase 8.4 timestamps are per-run wall-clock values
+            af.pop("analyzed_utc", None)
+            af["findings"] = [{k: v for k, v in f.items() if k != "observed_utc"} for f in af.get("findings", []) if isinstance(f, dict)]
+            result["attachment_forensics"] = af
             graph = dict(result.get("entity_graph", {}))
             edges = [dict(edge) for edge in graph.get("edges", [])]
             for edge in edges:

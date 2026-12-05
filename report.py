@@ -249,6 +249,60 @@ def html_smuggling_md(result):
         return []
 
 
+def attachment_forensics_md(result):
+    """Markdown for result["attachment_forensics"] (Phase 8.4): [] when absent or no attachment. NEVER raises. Read-only. Confirmed observations,
+    suspicious indicators and unsupported inspections are labelled separately; values are bounded and escaped; partial inspection is stated."""
+    try:
+        a = result.get("attachment_forensics") if isinstance(result, dict) else None
+        if not isinstance(a, dict) or a.get("status") in (None, "not_applicable"):
+            return []
+        t = lambda v, n=160: md_cell(str(v if v is not None else "-")[:n]).replace("`", "'")
+        st = a.get("status")
+        finds = [f for f in (a.get("findings") or []) if isinstance(f, dict)]
+        out = ["### Attachment forensics (Phase 8.4)", "",
+               "_Status: **%s**. %s attachment(s) inspected statically, %s finding(s), highest severity %s. Attachments were never executed, opened, extracted to disk or fetched; "
+               "signatures and heuristics are observations or indicators, not malware verdicts. Findings do not change the score._" % (
+                   t(st), t(a.get("attachments_examined", 0)), t(len(finds)), t(a.get("max_severity") or "none")), ""]
+        if st == "failed":
+            out += ["> **Attachment forensics not completed** (%s). This is a gap, not a clean result." % t(a.get("error")), ""]
+        elif a.get("incomplete"):
+            out += ["> **Incomplete or partly unsupported inspection:** %s. The absence of a finding is not a clean result." % t(", ".join(map(str, (a.get("limits_hit") or [])[:8])) or "see attachment status", 300), ""]
+        for s in [x for x in (a.get("attachments") or []) if isinstance(x, dict)][:25]:
+            ar = s.get("archive") if isinstance(s.get("archive"), dict) else {}
+            out.append("- _%s:_ `%s` - declared MIME `%s`, size %s, detected `%s` (%s), SHA-256 `%s`, status **%s**%s%s" % (
+                t(s.get("attachment_id"), 10), t(s.get("filename"), 80), t(s.get("declared_mime"), 60), t(s.get("size")), t(s.get("detected_type"), 24), t(s.get("signature_basis"), 100),
+                t(s.get("sha256") or "not computed", 64), t(s.get("status"), 12),
+                "; archive: %s entries, %s nested, depth %s" % (t(ar.get("entries"), 8), t(ar.get("nested_archives"), 6), t(ar.get("depth"), 3)) if ar.get("entries") is not None else "",
+                "; " + t("; ".join(map(str, s.get("reasons") or [])), 120) if s.get("reasons") else ""))
+        out.append("")
+        if not finds and st == "ok":
+            out += ["_No suspicious attachment indicator was found in what could be inspected. This is not a safety verdict._", ""]
+        shown = 0
+        for cls, title in (("confirmed_observation", "Confirmed observations"), ("suspicious_indicator", "Suspicious indicators"), ("unsupported_inspection", "Unsupported or incomplete inspection")):
+            group = [f for f in finds if f.get("classification") == cls]
+            if not group:
+                continue
+            out += ["**%s**" % title, ""]
+            for f in group:
+                if shown >= 50:
+                    break
+                shown += 1
+                at = f.get("attachment") if isinstance(f.get("attachment"), dict) else {}
+                o, d, i = (f.get(k) if isinstance(f.get(k), dict) else {} for k in ("observed", "derived", "inferred"))
+                out += ["**%s** - %s / `%s` in `%s`%s - severity %s, confidence %s" % (t(f.get("evidence_id"), 10), t(f.get("category"), 20), t(f.get("subtype"), 40), t(at.get("filename"), 80),
+                                                                                  " (member `%s`)" % t(f.get("member_path"), 120) if f.get("member_path") else "", t(f.get("severity"), 10), t(f.get("confidence"), 8)), "",
+                        "- _Observed:_ " + t(", ".join("%s=%s" % (k, v) for k, v in list(o.items())[:8]), 400),
+                        "- _Indicators:_ " + (t("; ".join("%s [%s]" % (x.get("label"), x.get("basis")) for x in (f.get("indicators") or [])[:8] if isinstance(x, dict)), 500) or "none"),
+                        "- _Inferred:_ %s. %s" % (t(i.get("conclusion"), 300), t(f.get("explanation"), 300)),
+                        "- _Limitations:_ " + t(" ".join(map(str, (f.get("limitations") or [])[:2])), 300), ""]
+        if len(finds) > shown:
+            out += ["_Showing %d of %d findings; the rest are in the stored result._" % (shown, len(finds)), ""]
+        out += ["**Limitations:** " + " ".join(t(s, 300) for s in (a.get("limitations") or [])[:6]), "_Analysed %s by attachment_forensics %s._" % (t(a.get("analyzed_utc"), 30), t(a.get("version"), 12)), ""]
+        return out
+    except Exception:
+        return []
+
+
 def entity_graph_md(result):
     """Markdown for the precomputed result["entity_graph"]. NEVER raises. Read-only: no database access. A result with no
     "entity_graph" key at all (older scans) yields nothing; a present-but-failed/incomplete graph states WHY, so it can never
@@ -532,7 +586,7 @@ def _scan_evidence_core(result):
         out += ["### Machine findings", ""] + (ia.findings_table_md(fnd, reg) if fnd else ["_No structured machine findings were recorded._"])
         out += ["", "### Evidence", ""] + (ia.evidence_table_md(reg) if reg else ["_No evidence was recorded for this scan._"])
         out += ["", ia.EVIDENCE_LEGEND, ""] + availability_md(reg)
-        return out + campaign_intel_md(result) + entity_graph_md(result) + qr_phishing_md(result) + html_smuggling_md(result)
+        return out + campaign_intel_md(result) + entity_graph_md(result) + qr_phishing_md(result) + html_smuggling_md(result) + attachment_forensics_md(result)
     except Exception as exc:
         return head + ["> **Evidence register could not be rendered** (%s). It is unverified; scores and verdicts are unaffected." % type(exc).__name__, ""]
 
