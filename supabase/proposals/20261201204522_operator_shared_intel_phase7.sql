@@ -1,6 +1,6 @@
 -- REVISED DRAFT -- Phase 7 shared operator intelligence. Schema contract corrected to match the client submission version.
 -- Draft only. The matching local migration file is generated separately; no hosted database is changed by these files.
--- Rollback draft: 20261202_operator_shared_intel_ROLLBACK.sql. Not executed.
+-- Rollback draft: 20261201204522_operator_shared_intel_phase7_rollback_draft.sql. Not executed.
 --
 -- Design: quarantine table with RLS and NO policies (no direct API access); SECURITY DEFINER RPCs treat every call as UNTRUSTED and
 -- validate server-side (tags, countries, TTP vocabulary, generic-only rejection, duplicates mirror operator_shared_intel.py);

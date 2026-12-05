@@ -6,7 +6,7 @@ import pandas as pd
 import classifier as K
 import config as C
 import training_data_generator as G
-import model_audit as A
+import classifier_training_audit as A
 
 
 def frame(rows):

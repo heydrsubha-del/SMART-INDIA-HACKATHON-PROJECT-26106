@@ -1,6 +1,6 @@
 """PYTHON MODEL of the exported/proposed SQL validators - NOT PostgreSQL. Used only to catch mistakes in expectations offline.
 Constants (IP ranges, domain regexes) are parsed from the audit CSVs, not retyped. Regex dialect differences (POSIX vs Python re) are
-negligible for these simple patterns but are one reason validation_checks.sql must still be run on the test project."""
+negligible for these simple patterns but are one reason indicator_validation_parity_checks.sql must still be run on the test project."""
 import csv, glob, ipaddress, math, os, re
 
 def audit_dir():

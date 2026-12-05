@@ -3,7 +3,7 @@
 NEW files (unzip over the repository root; none of them replaces an existing project file):
 - operator_profiles.py, operator_detection.py, operator_detection_store.py, operator_shared_intel.py, operator_detection_ui.py
 - operator_test_support.py, test_operator_profiles.py, test_operator_detection.py, test_operator_shared_intel.py, test_phase7_integration_script.py
-- supabase/proposals/20261202_operator_shared_intel.sql, supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql  (revised draft, not applied)
+- supabase/proposals/20261202_operator_shared_intel.sql, supabase/proposals/20261201204522_operator_shared_intel_phase7_rollback_draft.sql  (revised draft, not applied)
 - tools/phase7_integration/ : apply_phase7_integration.py, app_panel.txt.inc, analyzer_block.txt.inc, README_phase7_section.md, REVIEW_phase7_section.md, MANIFEST.md
 
 EXISTING files are NOT shipped. They are edited in place by `python tools/phase7_integration/apply_phase7_integration.py` (all-or-nothing, idempotent, preserves line endings, aborts without writing if a prerequisite module or anchor is missing):

@@ -64,15 +64,15 @@ jobs:
           cmd = [sys.executable, "-m", "pytest", "-q"]
           if audit_dir is None:
               private_modules = (
-                  "test_package_integrity.py",
-                  "test_label_regression.py",
-                  "test_validation_parity.py",
+                  "test_supabase_package_integrity.py",
+                  "test_indicator_label_regression.py",
+                  "test_indicator_validation_parity.py",
               )
               cmd.extend("--ignore=" + name for name in private_modules)
               notice = (
                   "Private SQL-export CSV corpus unavailable. The public CI run "
-                  "explicitly excludes test_package_integrity.py, test_label_regression.py, "
-                  "and test_validation_parity.py; run them locally with AUDIT_DIR set "
+                  "explicitly excludes test_supabase_package_integrity.py, test_indicator_label_regression.py, "
+                  "and test_indicator_validation_parity.py; run them locally with AUDIT_DIR set "
                   "to the five private export CSVs. These tests are not counted as passed."
               )
               print("::notice::" + notice)

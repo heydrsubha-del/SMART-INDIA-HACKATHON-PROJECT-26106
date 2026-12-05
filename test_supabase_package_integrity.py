@@ -1,11 +1,11 @@
 """Offline structural checks of the SQL package against the exported definitions (text/ACL level only - no SQL is executed).
 Needs AUDIT_DIR (or ./security_audit_inputs) with the five CSV exports."""
 import collections, csv, difflib, glob, os, re, unittest
-import sql_model as M
+import indicator_validation_sql_model as M
 
 D = M.audit_dir(); HERE = os.path.dirname(os.path.abspath(__file__))
 rd = lambda p: open(os.path.join(HERE, p), encoding="utf-8").read()
-MIG, RB = rd("supabase/migrations/20261014000001_protect_indicator_submission.sql"), rd("supabase/proposals/20261012_protect_indicator_submission_ROLLBACK.sql")
+MIG, RB = rd("supabase/migrations/20261014000001_protect_indicator_submission.sql"), rd("supabase/proposals/20261014000001_protect_indicator_submission_rollback_draft.sql")
 
 def export_defs():
     out = {}
@@ -95,7 +95,7 @@ class Migration(unittest.TestCase):
     def test_helper_acl_matches_private_helpers(self):
         self.assertIn("from public, anon, authenticated, service_role", MIG)
         self.assertIn("{postgres=X/postgres}", MIG)
-    def test_model_bigram_list_equals_sql_list(self):                       # no drift between sql_model.py and the migration
+    def test_model_bigram_list_equals_sql_list(self):                       # no drift between indicator_validation_sql_model.py and the migration
         arr = re.search(r"substr\(lbl, k, 2\) = any \(array\[(.*?)\]\)", MIG).group(1)
         self.assertEqual(re.findall(r"'([a-z]{2})'", arr), M.BIGRAMS); self.assertEqual(len(set(M.BIGRAMS)), 150)
     def test_old_vowel_heuristic_removed(self):

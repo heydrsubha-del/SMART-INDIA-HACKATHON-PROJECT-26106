@@ -1,7 +1,7 @@
-"""Regression tests for the subdomain-label rule. They exercise sql_model.py (a Python model of the proposed SQL) plus the REAL
-indicator_sanitizer for the subset invariant. PostgreSQL is not involved; validation_checks.sql is what must confirm the SQL."""
+"""Regression tests for the subdomain-label rule. They exercise indicator_validation_sql_model.py (a Python model of the proposed SQL) plus the REAL
+indicator_sanitizer for the subset invariant. PostgreSQL is not involved; indicator_validation_parity_checks.sql is what must confirm the SQL."""
 import random, string, unittest
-import sql_model as M
+import indicator_validation_sql_model as M
 from indicator_sanitizer import _looks_like_token as py_token
 
 READABLE = "misunderstandings straightforwardness accountverification customersupportcenter passwordresetservice microsoftonlineservices internationalization institutionalization counterrevolutionary electroencephalogram telecommunications characteristically unconstitutional responsibilities interdepartmental intercontinental unprofessionally compartmentalization uncharacteristically internationalisation representatives disproportionately counterproductive environmentalists photographically telecommunication confidentiality interoperability".split()

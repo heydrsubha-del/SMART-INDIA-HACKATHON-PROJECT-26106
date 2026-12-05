@@ -12,7 +12,7 @@ from sklearn.model_selection import GroupShuffleSplit
 
 import config as C
 
-INDEPENDENT_EVAL_CSV = os.path.join(C.BASE_DIR, "fixtures", "independent_eval.csv")
+INDEPENDENT_EVAL_CSV = os.path.join(C.BASE_DIR, "fixtures", "classifier_independent_eval.csv")
 _URL = re.compile(r"(?:https?://|www\.)\S+", re.I)
 
 

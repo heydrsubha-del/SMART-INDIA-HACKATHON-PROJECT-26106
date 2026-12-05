@@ -30,7 +30,7 @@ from sklearn.pipeline import Pipeline
 
 import config as C
 import training_data_generator
-import model_audit as A
+import classifier_training_audit as A
 
 # Public-hosting mode (SIH26106_MULTIUSER=1): the phishing model is shared by
 # every visitor, so it must NEVER be retrained from visitor-submitted feedback

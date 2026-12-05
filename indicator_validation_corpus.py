@@ -1,6 +1,6 @@
 """Shared corpus. (kind, value, py_accept, sql_now, sql_new, category, note)
 py_accept = indicator_sanitizer returns the value UNCHANGED (ok and value == input)  -> checked against the real module.
-sql_now / sql_new = current exported SQL / proposed migration -> checked ONLY against sql_model.py (a Python model), never run on PostgreSQL.
+sql_now / sql_new = current exported SQL / proposed migration -> checked ONLY against indicator_validation_sql_model.py (a Python model), never run on PostgreSQL.
 Rule: py_accept != sql_new is allowed only for INTENTIONAL_*, GAP*, DEFERRED_* or SQL_WEAKER_UNFIXED rows."""
 G65, G21 = "g" * 65, "g" * 21
 R = [

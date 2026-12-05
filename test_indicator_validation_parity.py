@@ -1,9 +1,9 @@
 """Offline. (1) corpus py column vs the REAL indicator_sanitizer; (2) every Python/SQL difference is categorised;
-(3) corpus sql columns vs sql_model.py (a Python model - NOT PostgreSQL). Needs AUDIT_DIR (or ./security_audit_inputs) for the model."""
+(3) corpus sql columns vs indicator_validation_sql_model.py (a Python model - NOT PostgreSQL). Needs AUDIT_DIR (or ./security_audit_inputs) for the model."""
 import unittest
 from indicator_sanitizer import sanitize_indicator
-import sql_model as M
-from validation_corpus import R, render_sql, _sql_literal
+import indicator_validation_sql_model as M
+from indicator_validation_corpus import R, render_sql, _sql_literal
 OK_DIFF = ("INTENTIONAL", "GAP", "DEFERRED", "SQL_WEAKER")
 
 class Corpus(unittest.TestCase):

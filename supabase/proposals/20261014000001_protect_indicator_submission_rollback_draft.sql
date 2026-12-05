@@ -1,7 +1,7 @@
 -- PROPOSED ROLLBACK - NOT APPLIED. Function text below is copied programmatically from the audit exports (query.csv, query__1_.csv).
 -- CREATE OR REPLACE keeps owner and ACL, and the migration issues no GRANT, so nothing here touches permissions.
 -- (valid_indicator's ACL is not in the exports; submit_indicators' ACL is {postgres=X/postgres,authenticated=X/postgres,service_role=X/postgres}.)
--- Run preflight_snapshot.sql before the migration and after this rollback; the md5/ACL columns must match.
+-- Run indicator_submission_security_snapshot.sql before the migration and after this rollback; the md5/ACL columns must match.
 begin;
 CREATE OR REPLACE FUNCTION private.valid_indicator(p_type text, p_value text)
  RETURNS boolean

@@ -351,7 +351,7 @@ class ProposalSql(unittest.TestCase):
         self.assertRegex(self.sql, r"revoke all on function[^;]*private\.operator_ref\(\)[^;]*from public, anon, authenticated")
 
     def test_rollback_exists(self):
-        self.assertIn("drop table", _read("supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql"))
+        self.assertIn("drop table", _read("supabase/proposals/20261201204522_operator_shared_intel_phase7_rollback_draft.sql"))
 
 
 class WithdrawalRetry(Base):
@@ -640,7 +640,7 @@ class GenerationSqlStatic(unittest.TestCase):
         for old in (r"set_operator_consent\(int, boolean\)", r"set_operator_consent\(int, boolean, boolean\)"):
             self.assertNotRegex(self.sql, r"create (or replace )?function public\." + old)
             self.assertNotRegex(self.sql, r"(grant|revoke)[^;]*public\." + old)
-        self.assertIn("withdraw_operator_contributions(int)", _read("supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql"))
+        self.assertIn("withdraw_operator_contributions(int)", _read("supabase/proposals/20261201204522_operator_shared_intel_phase7_rollback_draft.sql"))
 
 
 def _wait(ev, what):
@@ -1170,7 +1170,7 @@ class UpgradeSqlStatic(unittest.TestCase):
 
     def setUp(self):
         self.sql = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7.sql")
-        self.rb = _read("supabase/proposals/20261202_operator_shared_intel_ROLLBACK.sql")
+        self.rb = _read("supabase/proposals/20261201204522_operator_shared_intel_phase7_rollback_draft.sql")
 
     def test_legacy_contributions_table_is_upgraded_not_assumed(self):
         self.assertRegex(self.sql, r"alter table private\.operator_contributions add column if not exists consent_generation int check \(consent_generation is null or consent_generation >= 1\)")
