@@ -1,8 +1,8 @@
 """Safely annotate the four non-cryptographic MD5 uses flagged by Bandit.
 
 Run from the repository root (or place this helper next to app.py):
-    python apply_security_fixes.py          # validate only
-    python apply_security_fixes.py --apply  # make the four exact replacements
+    python annotate_noncryptographic_md5.py          # validate only
+    python annotate_noncryptographic_md5.py --apply  # make the four exact replacements
 
 The script refuses to edit if any expected source expression appears zero or
 multiple times. It preserves the original file's line endings and saves a

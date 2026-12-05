@@ -1,6 +1,6 @@
 """Escape email-controlled values rendered with st.markdown(..., unsafe_allow_html=True) in app.py.
 
-Usage (repo root):  python fix_html_injection.py [--check]
+Usage (repo root):  python escape_unsafe_html_values.py [--check]
 Exact-match edits only; aborts without writing if any target is missing, so it cannot
 corrupt a newer app.py. Preserves line endings. Idempotent."""
 import ast, sys
