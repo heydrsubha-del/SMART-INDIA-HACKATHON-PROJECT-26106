@@ -479,7 +479,55 @@ class Phase85ArchiveContentTests(unittest.TestCase):
         self.assertIn("truncated_gzip", subtypes(run(("t.gz", good[:len(good) // 2]))))
         self.assertEqual(run(("c.gz", good[:10] + b"\xff" * 30))["status"], "partial")
         bad = good[:-4] + (12345).to_bytes(4, "little")
-        self.assertIn("declared_size_inconsistent", subtypes(run(("i.gz", bad))))
+        res = run(("i.gz", bad))
+        self.assertIn("declared_size_inconsistent", subtypes(res))
+        self.assertNotIn("malformed_archive", subtypes(res))
+        f = find(res, "declared_size_inconsistent")[0]
+        self.assertEqual(f["observed"], {"declared_isize": 12345, "observed": len(b"plain text content\n" * 20)})
+        self.assertEqual(f["classification"], "confirmed_observation")
+
+    def test_gzip_bad_trailer_still_inspects_content(self):
+        """A stream whose ISIZE/CRC lie is still inflated and its content inspected (zlib's strict mode would have discarded the output)."""
+        good = gzip.compress(PE)
+        for label, bad in (("isize", good[:-4] + (1).to_bytes(4, "little")), ("crc", good[:-8] + b"\x00\x00\x00\x00" + good[-4:])):
+            res = run(("p.gz", bad))
+            self.assertNotIn("malformed_archive", subtypes(res), label)
+            self.assertTrue(any(f["subtype"] == "executable_content" and f["member_path"] == "p" for f in res["findings"]), label)
+        self.assertIn("gzip_checksum_mismatch", subtypes(run(("p.gz", good[:-8] + b"\x00\x00\x00\x00" + good[-4:]))))
+        self.assertNotIn("gzip_checksum_mismatch", subtypes(run(("p.gz", good[:-4] + (1).to_bytes(4, "little")))))
+
+    def test_gzip_valid_stream_has_no_trailer_findings(self):
+        res = run(("a.txt.gz", gzip.compress(b"plain text content\n" * 20)))
+        self.assertEqual((res["status"], res["findings"]), ("ok", []))
+
+    def test_gzip_bad_trailer_plus_trailing_data_keeps_both_findings(self):
+        good = gzip.compress(b"plain text content\n" * 20)
+        res = run(("t.gz", good[:-4] + (7).to_bytes(4, "little") + b"junk"))
+        self.assertTrue({"declared_size_inconsistent", "gzip_trailing_data"} <= subtypes(res))
+        self.assertEqual(res["status"], "partial")
+
+    def test_gzip_genuinely_malformed_streams_keep_their_findings(self):
+        good = gzip.compress(b"plain text content\n" * 20)
+        corrupt = good[:10] + b"\xff" * (len(good) - 10)                    # invalid deflate data: no trailer to blame
+        res = run(("c.gz", corrupt))
+        self.assertIn("malformed_archive", subtypes(res))
+        self.assertEqual((res["status"], res["attachments"][0]["archive"]["status"]), ("partial", "unsupported"))
+        for cut in (len(good) // 2, len(good) - 3):                         # truncated body, truncated trailer
+            res = run(("t.gz", good[:cut]))
+            self.assertIn("truncated_gzip", subtypes(res), cut)
+            self.assertNotIn("declared_size_inconsistent", subtypes(res), cut)
+            self.assertEqual(res["status"], "partial", cut)
+        res = run(("h.gz", b"\x1f\x8b\x08\x08" + b"\x00" * 6 + b"no-terminator" * 3))     # FNAME never terminated
+        self.assertEqual(res["status"], "partial")
+        self.assertTrue(res["limits_hit"])
+
+    def test_gzip_lenient_path_is_bounded(self):
+        bomb = gzip.compress(b"\0" * (3 * 1024 * 1024))
+        bad = bomb[:-4] + (5).to_bytes(4, "little")
+        with mock.patch.object(AF, "MAX_ARCHIVE_DECOMPRESSED", 1024 * 1024):
+            res = run(("b.gz", bad))
+        self.assertEqual(res["status"], "partial")
+        self.assertIn("decompression_limit_reached", subtypes(res))
 
     def test_gzip_depth_and_budget(self):
         data = b"x" * 100

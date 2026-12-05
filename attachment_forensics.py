@@ -26,6 +26,7 @@ import time
 import zipfile
 import zlib
 from collections import Counter
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
 from urllib.parse import urlsplit
@@ -730,10 +731,54 @@ def _gunzip_bounded(data, limit):
     try:
         out = d.decompress(bytes(data), limit + 1)
     except zlib.error:
-        return None, "corrupt", d
+        # zlib's gzip mode also validates the CRC/ISIZE trailer and raises on a mismatch, discarding the output. A valid stream with a lying
+        # trailer must still be inspected and reported, so retry on the raw deflate data and verify the trailer ourselves.
+        return _gunzip_lenient(data, limit)
     if len(out) > limit:
         return out[:limit], "over_limit", d
     return out, ("complete" if d.eof else "truncated"), d
+
+
+def _gzip_header_len(data):
+    """Length of the gzip header (incl. FEXTRA/FNAME/FCOMMENT/FHCRC) or None if malformed. Bounded; reads nothing past the header."""
+    try:
+        if len(data) < 18 or bytes(data[:3]) != b"\x1f\x8b\x08":
+            return None
+        flg, pos = data[3], 10
+        if flg & 4:
+            pos += 2 + int.from_bytes(data[pos:pos + 2], "little")
+        for bit in (8, 16):
+            if flg & bit:
+                end = bytes(data[pos:pos + 1024]).find(b"\0")
+                if end < 0:
+                    return None
+                pos += end + 1
+        if flg & 2:
+            pos += 2
+        return pos if pos <= len(data) else None
+    except Exception:
+        return None
+
+
+def _gunzip_lenient(data, limit):
+    """Raw-deflate retry used only after the strict gzip decode failed. Genuinely corrupt deflate data still returns 'corrupt'; a good stream
+    with a wrong CRC32/ISIZE returns 'complete' with the declared trailer values in info.trailer. Output never exceeds `limit` bytes."""
+    hdr = _gzip_header_len(data)
+    if hdr is None:
+        return None, "corrupt", None
+    d = zlib.decompressobj(-15)
+    try:
+        out = d.decompress(bytes(data[hdr:]), limit + 1)
+    except zlib.error:
+        return None, "corrupt", None
+    if len(out) > limit:
+        return out[:limit], "over_limit", d
+    tr = bytes(d.unused_data[:8]) if d.eof else b""
+    if len(tr) < 8:
+        return out, "truncated", d
+    info = SimpleNamespace(unused_data=bytes(d.unused_data[8:]), trailer={"crc_ok": (zlib.crc32(out) & 0xFFFFFFFF) == int.from_bytes(tr[:4], "little"),
+                                                                       "isize": int.from_bytes(tr[4:8], "little")})
+    return out, "complete", info
 
 
 def _base(name):
@@ -974,6 +1019,14 @@ def _gzip_forensics(cx, data, name, depth, budget, path=None):
         cx.add("archive", "gzip_trailing_data", "suspicious_indicator", "medium", 0.7, {"trailing_bytes": len(d.unused_data)},
                "%d byte(s) follow the end of the gzip stream (another member or appended data)." % len(d.unused_data),
                "Appended data or extra gzip members can hide content; the trailing bytes were NOT inspected", member=path, limits=["Trailing bytes were not decompressed or analysed."])
+    if state == "complete" and getattr(d, "trailer", None):          # strict decode rejected the trailer; values come from the lenient retry
+        tr = d.trailer
+        if tr["isize"] != (len(out) & 0xFFFFFFFF):
+            cx.add("archive", "declared_size_inconsistent", "confirmed_observation", "medium", 0.85, {"declared_isize": tr["isize"], "observed": len(out)},
+                   "The gzip trailer size does not match the inflated length.", "Declared sizes cannot be trusted; the stream itself was inflated and inspected", member=path)
+        if not tr["crc_ok"]:
+            cx.add("archive", "gzip_checksum_mismatch", "confirmed_observation", "medium", 0.85, {"observed_length": len(out)},
+                   "The gzip CRC-32 trailer does not match the inflated data.", "A bad checksum means the stream was altered or is damaged; the data was still inspected", member=path)
     elif state == "complete" and len(data) >= 4 and (len(out) & 0xFFFFFFFF) != int.from_bytes(data[-4:], "little"):
         cx.add("archive", "declared_size_inconsistent", "confirmed_observation", "medium", 0.85, {"declared_isize": int.from_bytes(data[-4:], "little"), "observed": len(out)},
                "The gzip trailer size does not match the inflated length.", "Declared sizes cannot be trusted", member=path)
