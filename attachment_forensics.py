@@ -16,8 +16,10 @@ combination; never a malware verdict) and unsupported_inspection (a gap). "No fi
 what could be inspected; unsupported or truncated inspection makes the result partial and is never reported as clean.
 No score weight is touched here.
 """
+import bz2
 import hashlib
 import io
+import lzma
 import os
 import re
 import struct
@@ -84,7 +86,7 @@ MAX_NAME_CHARS = _limit("MAX_NAME_CHARS", 255, 1024)                            
 MAX_SECONDS = _limit("MAX_SECONDS", 10, 60)                                             # wall-clock budget per attachment (archive loops)
 HEAD = 4096
 
-_ARCH_EXT = (".zip", ".rar", ".7z", ".gz", ".tgz", ".cab", ".iso", ".img", ".jar", ".apk", ".tar")
+_ARCH_EXT = (".zip", ".rar", ".7z", ".gz", ".tgz", ".bz2", ".tbz2", ".tbz", ".xz", ".txz", ".cab", ".iso", ".img", ".jar", ".apk", ".tar")
 _EXEC_EXT = (".exe", ".dll", ".scr", ".com", ".pif", ".cpl", ".sys", ".msi", ".msp", ".drv")
 _SCRIPT_EXT = (".js", ".jse", ".vbs", ".vbe", ".wsf", ".wsh", ".ps1", ".psm1", ".bat", ".cmd", ".hta", ".sh", ".py", ".lnk", ".jar", ".reg", ".inf", ".sct")
 _MACRO_EXT = (".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm", ".xlam", ".ppam", ".ppsm", ".sldm")
@@ -95,9 +97,10 @@ _EXT_FAMILY = {**{e: "executable" for e in _EXEC_EXT}, ".pdf": "pdf", ".rtf": "r
                ".txt": "text", ".csv": "text", ".log": "text", ".zip": "archive", ".tar": "archive", ".rar": "archive", ".7z": "archive", ".gz": "archive", ".cab": "archive",
                ".doc": "office_legacy", ".xls": "office_legacy", ".ppt": "office_legacy", ".lnk": "shortcut", ".iso": "disk_image", ".jar": "archive_java",
                **{e: "office_ooxml" for e in _OOXML_EXT}}
+_EXT_FAMILY.update({e: "archive" for e in (".bz2", ".tbz2", ".tbz", ".xz", ".txz")})
 _TYPE_FAMILY = {"pe": "executable", "mz_unverified": "executable", "elf": "executable", "java_class": "java", "zip": "archive", "zip_jar_candidate": "archive_java",
                 "jar": "archive_java", "apk": "archive_java", "docx": "office_ooxml", "xlsx": "office_ooxml", "pptx": "office_ooxml", "rar": "archive", "7z": "archive",
-                "gzip": "archive", "cab": "archive", "tar": "archive", "pdf": "pdf", "ole2": "office_legacy", "rtf": "rtf", "png": "image", "jpeg": "image", "gif": "image",
+                "gzip": "archive", "bzip2": "archive", "xz": "archive", "cab": "archive", "tar": "archive", "pdf": "pdf", "ole2": "office_legacy", "rtf": "rtf", "png": "image", "jpeg": "image", "gif": "image",
                 "lnk": "shortcut", "iso": "disk_image", "script": "script", "text": "text"}
 _MIME_FAMILY = (("application/pdf", "pdf"), ("application/zip", "archive"), ("application/x-zip", "archive"), ("application/x-rar", "archive"), ("application/vnd.rar", "archive"),
                 ("application/x-7z", "archive"), ("application/gzip", "archive"), ("application/x-gzip", "archive"), ("application/java-archive", "archive_java"),
@@ -181,7 +184,9 @@ def identify(data, name=""):
         return {"type": t, "family": _TYPE_FAMILY.get(t), "basis": sig["basis"], "signature": sig["name"]}
     h = bytes(data[:16])
     extra = ((h[:5] == b"{\\rtf", "rtf", "RTF header"), (h[:8] == b"\x89PNG\r\n\x1a\n", "png", "PNG magic"), (h[:3] == b"\xff\xd8\xff", "jpeg", "JPEG magic"),
-             (h[:4] in (b"GIF8",), "gif", "GIF magic"), (h[:4] == b"L\x00\x00\x00" and bytes(data[4:20]) == bytes.fromhex("0114020000000000c000000000000046"), "lnk", "Windows shortcut header"),
+             (h[:4] in (b"GIF8",), "gif", "GIF magic"),
+             (h[:3] == b"BZh" and h[3:4] != b"" and h[3:4] in b"123456789", "bzip2", "BZIP2 stream header (BZh + block-size digit)"),
+             (h[:6] == b"\xfd7zXZ\x00", "xz", "XZ stream header magic"), (h[:4] == b"L\x00\x00\x00" and bytes(data[4:20]) == bytes.fromhex("0114020000000000c000000000000046"), "lnk", "Windows shortcut header"),
              (len(data) > 0x8006 and bytes(data[0x8001:0x8006]) == b"CD001", "iso", "ISO 9660 volume descriptor"))
     for ok, t, basis in extra:
         if ok:
@@ -227,7 +232,7 @@ def _zip_preflight(data):
 
 # Recognised non-ZIP containers that never legitimately carry an appended ZIP. PE/MZ and ELF are deliberately absent: self-extracting
 # archives are executable stubs followed by a ZIP, and keep their existing supported behaviour (accepted or rejected by the validator).
-_NO_APPENDED_ZIP = ("pdf", "png", "jpeg", "gif", "rtf", "ole2", "gzip", "rar", "7z", "cab", "iso", "lnk", "java_class")
+_NO_APPENDED_ZIP = ("pdf", "png", "jpeg", "gif", "rtf", "ole2", "gzip", "bzip2", "xz", "rar", "7z", "cab", "iso", "lnk", "java_class")
 
 
 def _hidden_zip_after_file(data, ident):
@@ -705,7 +710,7 @@ def _ooxml_forensics(cx, zf, infos, names, summ, budget, path, name):
 # ---------------------------------------------------------------- Phase 8.5: TAR / GZIP / TGZ content forensics
 # Static, in-memory and bounded: member bytes are sliced out of the already-held archive bytes (no extraction API, no disk, no links followed),
 # gzip is inflated with a hard output cap, every limit reached is recorded (partial result), nothing is executed or rendered.
-_ARCHIVE_TYPES = ("zip", "zip_jar_candidate", "jar", "docx", "xlsx", "pptx", "apk", "tar", "gzip", "rar", "7z", "cab", "iso")
+_ARCHIVE_TYPES = ("zip", "zip_jar_candidate", "jar", "docx", "xlsx", "pptx", "apk", "tar", "gzip", "bzip2", "xz", "rar", "7z", "cab", "iso")
 _HTML_EXT = (".html", ".htm", ".xhtml", ".svg", ".hta", ".mht")
 
 
@@ -1054,6 +1059,160 @@ def _gzip_forensics(cx, data, name, depth, budget, path=None):
     return summ
 
 
+# ---------------------------------------------------------------- Phase 8.6: BZIP2 / XZ stream forensics
+# Same model as GZIP: structural identification, in-memory decompression with a hard per-call output cap (never an unbounded call), every limit
+# recorded, nothing written to disk, executed or rendered. Output of a stream that fails to decode is discarded (no recovery); stdlib bz2/lzma
+# cannot tell a checksum failure from other corruption, so both are reported as a corrupt, uninspected stream.
+_STEP = 1024 * 1024                                  # decoder output granularity; the deadline is checked between steps
+_XZ_MEMLIMIT = 64 * 1024 * 1024                      # decoder dictionary/memory ceiling (an XZ header can request far more than the output cap)
+_XZ_MAGIC = b"\xfd7zXZ\x00"
+_BZ_NEXT_MAGICS = (b"\x31\x41\x59\x26\x53\x59", b"\x17\x72\x45\x38\x50\x90")      # first block header / end-of-stream marker
+_COMPRESSED_TYPES = ("gzip", "bzip2", "xz")
+_WRAP = {"bzip2": {"label": "BZIP2", "ext": (".bz2",), "tar_ext": (".tbz2", ".tbz")}, "xz": {"label": "XZ", "ext": (".xz",), "tar_ext": (".txz",)}}
+
+
+def _decompress_bounded(kind, data, limit, budget):
+    """(output, state, tail). state: complete | truncated | over_limit | corrupt | memory_limit | time_limit | stalled.
+    Every decoder call carries max_length, so output never exceeds limit + 1 bytes. Output of corrupt/stalled/limit-by-memory/time streams is
+    discarded (b'') because it cannot be trusted. `tail` is the unused input after a complete first stream."""
+    try:
+        dec = bz2.BZ2Decompressor() if kind == "bzip2" else lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=_XZ_MEMLIMIT)
+    except Exception:
+        return b"", "corrupt", b""
+    out, src, idle = bytearray(), (data if isinstance(data, bytes) else bytes(data)), 0
+    while True:
+        if budget.expired():
+            return b"", "time_limit", b""
+        try:
+            chunk = dec.decompress(src, min(_STEP, limit + 1 - len(out)))
+        except MemoryError:
+            return b"", "memory_limit", b""
+        except lzma.LZMAError as exc:
+            return b"", ("memory_limit" if "memory" in str(exc).lower() else "corrupt"), b""
+        except (OSError, ValueError, EOFError):
+            return b"", "corrupt", b""
+        src = b""
+        out += chunk
+        if len(out) > limit:
+            return bytes(out[:limit]), "over_limit", b""
+        if dec.eof:
+            return bytes(out), "complete", bytes(dec.unused_data)
+        if dec.needs_input:
+            return bytes(out), "truncated", b""
+        idle = 0 if chunk else idle + 1
+        if idle > 8:
+            return b"", "stalled", b""
+
+
+def _next_stream(kind, tail):
+    """True if the bytes after the first stream begin another structurally valid stream header (concatenated stream); else plain trailing data."""
+    if kind == "bzip2":
+        t = bytes(tail[:10])
+        return len(t) == 10 and t[:3] == b"BZh" and t[3:4] in (b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9") and t[4:10] in _BZ_NEXT_MAGICS
+    return bytes(tail[:4096]).lstrip(b"\0")[:6] == _XZ_MAGIC
+
+
+def _wrapped_name(name, kind):
+    n, low = str(name), str(name).lower()
+    for e in _WRAP[kind]["tar_ext"]:
+        if low.endswith(e):
+            return _base(n[:-len(e)] + ".tar") or "decompressed"
+    for e in _WRAP[kind]["ext"]:
+        if low.endswith(e) and len(n) > len(e):
+            return _base(n[:-len(e)]) or "decompressed"
+    return _base(n + ".out") or "decompressed"
+
+
+def _compressed_forensics(cx, data, name, depth, budget, path, kind):
+    """Bounded BZIP2/XZ inspection: decompress to at most the per-archive/per-attachment cap, then inspect the result (TAR, ZIP, PDF, script, HTML) in memory."""
+    label = _WRAP[kind]["label"]
+    summ = {"depth": depth, "entries": None, "compressed_total": len(data), "declared_uncompressed_total": None, "max_ratio": 0.0, "nested_archives": 0,
+            "detected_type": kind, "status": "inspected"}
+    where = _safe(path or name, 40)
+    if depth >= MAX_DEPTH:
+        budget.note("archive_depth_limit:%s" % where)
+        summ["status"] = "partial"
+        return summ
+    cap = min(MAX_ARCHIVE_DECOMPRESSED, MAX_TOTAL_DECOMPRESS - budget.decompressed)
+    if cap <= 0 or budget.expired():
+        budget.note("decompression_budget_limit" if cap <= 0 else "attachment_time_limit")
+        summ["status"] = "partial"
+        return summ
+    out, state, tail = _decompress_bounded(kind, data, cap, budget)
+    if state in ("corrupt", "stalled"):
+        cx.add("archive", "malformed_archive", "confirmed_observation", "medium", 0.7, {"format": kind, "error": "decode_error"},
+               "The %s stream is invalid, truncated mid-structure, corrupt or failed its integrity check and could not be decompressed." % label,
+               "A damaged or deliberately malformed stream can evade scanners; contents were not inspected and no recovery was attempted", member=path,
+               limits=["Compressed content is unknown; output of an untrustworthy stream is discarded."])
+        budget.note("unsupported:corrupt_%s:%s" % (kind, where))
+        summ["status"] = "unsupported"
+        return summ
+    if state == "memory_limit":
+        cx.add("archive", "decompression_limit_reached", "suspicious_indicator", "medium", 0.6, {"limit": "decoder_memory", "limit_bytes": _XZ_MEMLIMIT, "compressed_bytes": len(data)},
+               "The %s decoder would need more than %d bytes of memory; the stream was not decompressed." % (label, _XZ_MEMLIMIT),
+               "A very large decoder dictionary is a resource-exhaustion technique; the content was NOT inspected", [{"label": "decoder memory limit reached", "basis": "observed"}], member=path,
+               limits=["Compressed content was not inspected."])
+        budget.note("%s_memory_limit:%s" % (kind, where))
+        summ["status"] = "partial"
+        return summ
+    if state == "time_limit":
+        budget.note("attachment_time_limit")
+        summ["status"] = "partial"
+        return summ
+    budget.take(len(out))
+    summ["declared_uncompressed_total"] = len(out)
+    ratio = len(out) / max(len(data), 1)
+    summ["max_ratio"] = round(ratio, 1)
+    if state == "over_limit":
+        budget.note("archive_decompressed_bytes_limit:%s" % where)
+        summ["status"] = "partial"
+        cx.add("archive", "decompression_limit_reached", "suspicious_indicator", "medium", 0.6, {"limit_bytes": cap, "compressed_bytes": len(data), "minimum_ratio": round(cap / max(len(data), 1), 1)},
+               "Decompressing the %s stream reached the %d byte limit; the rest was not decompressed." % (label, cap),
+               "Either a very large legitimate file or a decompression bomb; the remainder was NOT inspected", [{"label": "output limit reached while decompressing", "basis": "observed"}], member=path,
+               limits=["Only the first %d decompressed bytes were inspected." % cap])
+    elif state == "truncated":
+        budget.note("%s_stream_incomplete:%s" % (kind, where))
+        summ["status"] = "partial"
+        cx.add("archive", "truncated_" + kind, "confirmed_observation", "medium", 0.8, {"decompressed_bytes": len(out)}, "The %s stream ends before its end-of-stream marker." % label,
+               "Truncated streams hide content; only the unverified data before the break was inspected", member=path, limits=["Data after the truncation point does not exist or was not decodable."])
+    if state != "over_limit" and len(out) >= 1024 * 1024 and ratio >= RATIO_LIMIT:
+        cx.add("archive", "suspicious_compression_ratio", "suspicious_indicator", "high" if ratio >= 10 * RATIO_LIMIT else "medium", 0.65,
+               {"compressed_bytes": len(data), "decompressed_bytes": len(out), "ratio": round(ratio, 1), "ratio_limit": RATIO_LIMIT},
+               "The %s stream decompresses by %.0f:1 (limit %d:1)." % (label, ratio, RATIO_LIMIT), "A very high ratio is characteristic of a decompression bomb", [{"label": "ratio >= %d:1" % RATIO_LIMIT, "basis": "derived"}], member=path)
+    if state == "complete" and tail:
+        conc = _next_stream(kind, tail)
+        sub = kind + ("_concatenated_stream" if conc else "_trailing_data")
+        summ["status"] = "partial"
+        budget.note("%s_not_inspected:%s" % (sub, where))
+        cx.add("archive", sub, "suspicious_indicator", "medium", 0.7, {"trailing_bytes": len(tail), "next_stream_header": bool(conc)},
+               "%d byte(s) follow the end of the first %s stream (%s)." % (len(tail), label, "a further concatenated stream" if conc else "appended data"),
+               "Extra streams or appended data can hide content; the bytes after the first stream were NOT decompressed or analysed", member=path,
+               limits=["Only the first stream was inspected; bytes after it were not decompressed or analysed."])
+    if not out:
+        return summ
+    inner = _wrapped_name(name, kind)
+    ident0 = identify(out[:HEAD], inner)
+    ipath = (path + "!" if path else "") + inner
+    wrapped = ident0["type"] in _COMPRESSED_TYPES
+    if wrapped:
+        if budget.nested >= MAX_NESTED:
+            budget.note("nested_archive_limit:%s" % where)
+            summ["status"] = "partial"
+            _name_checks(cx, inner, ident0, "", member=ipath)
+            return summ
+        budget.nested += 1
+        summ["nested_archives"] += 1
+    ident, extra = _inspect_bytes(cx, out, inner, "", depth + 1 if wrapped else depth, budget, ipath, nested=True)
+    summ["inner_type"] = ident["type"]
+    inner_ar = extra.get("archive") if isinstance(extra.get("archive"), dict) else {}
+    summ["entries"] = inner_ar.get("entries")
+    if inner_ar.get("status") in ("partial", "unsupported") and summ["status"] == "inspected":
+        summ["status"] = inner_ar["status"]
+    summ["nested_archives"] += inner_ar.get("nested_archives", 0) or 0
+    _html_member(cx, inner, out, ipath, budget)
+    return summ
+
+
 def _inspect_bytes(cx, data, name, ctype, depth, budget, path=None, nested=False):
     ident = identify(data, name)
     if nested:
@@ -1089,6 +1248,8 @@ def _inspect_bytes(cx, data, name, ctype, depth, budget, path=None, nested=False
         return ident, {**rej_extra, "archive": _tar_forensics(cx, data, name, depth, budget, path)}
     elif ctyp == "gzip":
         return ident, {**rej_extra, "archive": _gzip_forensics(cx, data, name, depth, budget, path)}
+    elif ctyp in ("bzip2", "xz"):
+        return ident, {**rej_extra, "archive": _compressed_forensics(cx, data, name, depth, budget, path, ctyp)}
     elif ctyp in ("rar", "7z", "cab", "iso"):
         budget.note("unsupported:%s_contents:%s" % (ctyp, _safe(path or name, 40)))
         cx.add("archive", "unsupported_archive_format", "unsupported_inspection", "low", 0, {"detected_type": ctyp, "signature_basis": ident["basis"]},
@@ -1175,7 +1336,7 @@ def _empty(status="not_applicable"):
 _LIMITATIONS = [
     "Static inspection only: attachments were never executed, opened by an application, rendered, extracted to disk or fetched; macros, scripts and document actions were not run.",
     "A byte signature or heuristic is an observation or indicator, not a malware verdict; this engine does not detect malware.",
-    "Supported container inspection: ZIP (incl. OOXML/JAR), PDF token scan, legacy Office/RTF markers, script heuristics. RAR, 7z, CAB and ISO are identified by structure only (contents not inspected, result partial); TAR, GZIP and TGZ are inspected in memory within the stated limits; encrypted content, compressed PDF object streams and VBA code are not decoded.",
+    "Supported container inspection: ZIP (incl. OOXML/JAR), PDF token scan, legacy Office/RTF markers, script heuristics. RAR, 7z, CAB and ISO are identified by structure only (contents not inspected, result partial); TAR, GZIP, TGZ, BZIP2, XZ and TAR wrapped in them (TBZ/TBZ2/TXZ) are inspected in memory within the stated limits (concatenated streams and trailing bytes are reported, not inspected); encrypted content, compressed PDF object streams and VBA code are not decoded.",
     "Declared archive sizes and ratios are header values and can be false; nested archives are opened only within the stated limits.",
     "No findings means nothing suspicious was found in what could be inspected; unsupported or truncated inspection makes the result partial and is never a clean result.",
 ]
