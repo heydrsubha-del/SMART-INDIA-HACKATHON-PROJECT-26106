@@ -1,8 +1,8 @@
 """Reviewer CLI for quarantined community submissions (run by an authorized reviewer, NOT part of the public app).
 
-  python review_tool.py list
-  python review_tool.py approve <id> [note]
-  python review_tool.py reject  <id> [note]
+  python review_community_submissions_cli.py list
+  python review_community_submissions_cli.py approve <id> [note]
+  python review_community_submissions_cli.py reject  <id> [note]
 
 Env: SIH26106_SUPABASE_URL, SIH26106_SUPABASE_ANON_KEY (public), SIH26106_REVIEWER_JWT (the reviewer's own signed-in
 session token with MFA). The service-role key is never used and is refused. Promotion to 'verified' happens inside the

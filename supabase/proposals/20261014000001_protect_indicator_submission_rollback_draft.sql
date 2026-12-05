@@ -1,4 +1,4 @@
--- PROPOSED ROLLBACK - NOT APPLIED. Function text below is copied programmatically from the audit exports (query.csv, query__1_.csv).
+-- PROPOSED ROLLBACK - NOT APPLIED. Function text below is copied programmatically from the audit exports (public_submit_indicators.csv, private_valid_indicator.csv).
 -- CREATE OR REPLACE keeps owner and ACL, and the migration issues no GRANT, so nothing here touches permissions.
 -- (valid_indicator's ACL is not in the exports; submit_indicators' ACL is {postgres=X/postgres,authenticated=X/postgres,service_role=X/postgres}.)
 -- Run indicator_submission_security_snapshot.sql before the migration and after this rollback; the md5/ACL columns must match.
