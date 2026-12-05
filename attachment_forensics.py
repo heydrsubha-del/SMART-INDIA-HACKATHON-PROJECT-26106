@@ -21,7 +21,10 @@ import io
 import os
 import re
 import struct
+import tarfile
+import time
 import zipfile
+import zlib
 from collections import Counter
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
@@ -71,6 +74,13 @@ MAX_RELS = _limit("MAX_RELS", 100, 1000)
 MAX_REL_BYTES = _limit("MAX_REL_BYTES", 262144, 4 * 1024 * 1024)
 SCAN_BYTES = _limit("SCAN_BYTES", 5 * 1024 * 1024, 32 * 1024 * 1024)   # bytes scanned for PDF/OLE/RTF/script indicators
 MAX_FINDINGS = _limit("MAX_FINDINGS", 150, 1000)
+# Phase 8.5 (TAR / GZIP / TGZ content forensics)
+MAX_ARCHIVE_MEMBERS = _limit("MAX_ARCHIVE_MEMBERS", 2000, 20000)                        # TAR members examined per archive
+MAX_ARCHIVE_DECOMPRESSED = _limit("MAX_ARCHIVE_DECOMPRESSED", 16 * 1024 * 1024, 64 * 1024 * 1024)   # bytes decompressed/read per archive
+MAX_MEMBER_BYTES = _limit("MAX_MEMBER_BYTES", 2 * 1024 * 1024, 16 * 1024 * 1024)       # bytes read from one member for inspection
+MAX_MEMBER_READS = _limit("MAX_MEMBER_READS", 200, 2000)                                # member content reads per archive
+MAX_NAME_CHARS = _limit("MAX_NAME_CHARS", 255, 1024)                                    # TAR member name length flagged
+MAX_SECONDS = _limit("MAX_SECONDS", 10, 60)                                             # wall-clock budget per attachment (archive loops)
 HEAD = 4096
 
 _ARCH_EXT = (".zip", ".rar", ".7z", ".gz", ".tgz", ".cab", ".iso", ".img", ".jar", ".apk", ".tar")
@@ -126,7 +136,10 @@ def _label(score):
 
 class _Budget:
     def __init__(self):
-        self.limits, self.decompressed, self.nested = [], 0, 0
+        self.limits, self.decompressed, self.nested, self.deadline = [], 0, 0, None
+
+    def expired(self):
+        return self.deadline is not None and time.monotonic() > self.deadline
 
     def note(self, name):
         if name not in self.limits:
@@ -688,6 +701,306 @@ def _ooxml_forensics(cx, zf, infos, names, summ, budget, path, name):
 
 
 # ---------------------------------------------------------------- per-attachment dispatch
+# ---------------------------------------------------------------- Phase 8.5: TAR / GZIP / TGZ content forensics
+# Static, in-memory and bounded: member bytes are sliced out of the already-held archive bytes (no extraction API, no disk, no links followed),
+# gzip is inflated with a hard output cap, every limit reached is recorded (partial result), nothing is executed or rendered.
+_ARCHIVE_TYPES = ("zip", "zip_jar_candidate", "jar", "docx", "xlsx", "pptx", "apk", "tar", "gzip", "rar", "7z", "cab", "iso")
+_HTML_EXT = (".html", ".htm", ".xhtml", ".svg", ".hta", ".mht")
+
+
+def _gzip_name(data):
+    """Original filename from the gzip header (FNAME), untrusted and bounded; None if absent or malformed."""
+    try:
+        if len(data) < 10 or bytes(data[:2]) != b"\x1f\x8b":
+            return None
+        flg, pos = data[3], 10
+        if flg & 4:
+            pos += 2 + int.from_bytes(data[pos:pos + 2], "little")
+        if flg & 8:
+            end = bytes(data[pos:pos + 300]).find(b"\0")
+            return bytes(data[pos:pos + end]).decode("latin-1")[:255] if end >= 0 else None
+    except Exception:
+        pass
+    return None
+
+
+def _gunzip_bounded(data, limit):
+    """(output, state, decompressobj): state complete | truncated | over_limit | corrupt. Output never exceeds `limit` bytes."""
+    d = zlib.decompressobj(31)
+    try:
+        out = d.decompress(bytes(data), limit + 1)
+    except zlib.error:
+        return None, "corrupt", d
+    if len(out) > limit:
+        return out[:limit], "over_limit", d
+    return out, ("complete" if d.eof else "truncated"), d
+
+
+def _base(name):
+    return re.split(r"[\\/]", str(name))[-1] or str(name)
+
+
+def _link_escapes(member_norm, target, hard):
+    """True if a link target leaves the archive root (absolute or climbing above it), resolved lexically only; never followed."""
+    if target.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", target):
+        return True
+    base = [] if hard else [p for p in member_norm.split("/")[:-1] if p]
+    for part in re.split(r"[\\/]", target):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not base:
+                return True
+            base.pop()
+        else:
+            base.append(part)
+    return False
+
+
+def _html_member(cx, base, data, path, budget):
+    """Reuse the Phase 8.3 engine on an HTML-like archive member (bytes only; nothing rendered or executed)."""
+    if _ext(base) not in _HTML_EXT:
+        return
+    r = _hs.analyze(parsed={"attachments": [{"filename": base, "size": len(data), "data": bytes(data)}]})
+    fnd = [f for f in (r.get("findings") or []) if isinstance(f, dict)]
+    if fnd:
+        sev = r.get("max_severity") if r.get("max_severity") in SEVERITIES else "medium"
+        cx.add("archive", "html_smuggling_in_member", "suspicious_indicator", sev, 0.6,
+               {"finding_count": len(fnd), "categories": sorted({str(f.get("category")) for f in fnd})[:8], "subtypes": sorted({str(f.get("subtype")) for f in fnd})[:8]},
+               "Archive member %s contains HTML/script constructs flagged by the HTML smuggling engine (%d finding(s))." % (_safe(base, 80), len(fnd)),
+               "An indicator derived from static inspection of the member bytes; not a malware verdict", [{"label": "HTML smuggling engine findings in archive member", "basis": "derived"}],
+               derived={"html_smuggling_status": r.get("status"), "html_smuggling_max_severity": r.get("max_severity")}, member=path, key=base)
+    if r.get("incomplete"):
+        budget.note("member_html_inspection_incomplete:%s" % _safe(base, 40))
+
+
+def _tar_forensics(cx, data, name, depth, budget, path=None):
+    """Bounded in-memory TAR inspection. Returns an archive summary dict (same keys as the ZIP summary where applicable)."""
+    summ = {"depth": depth, "entries": 0, "entries_examined": 0, "declared_uncompressed_total": 0, "compressed_total": len(data), "max_ratio": 0.0, "encrypted_entries": 0,
+            "nested_archives": 0, "links": 0, "member_reads": 0, "detected_type": "tar", "status": "inspected"}
+    where = _safe(path or name, 40)
+
+    def partial(limit_name):
+        budget.note("%s:%s" % (limit_name, where))
+        summ["status"] = "partial"
+
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:")      # uncompressed streams only; gzip is handled by _gzip_forensics
+    except Exception as exc:
+        cx.add("archive", "malformed_archive", "confirmed_observation", "medium", 0.7, {"error": type(exc).__name__}, "The TAR structure could not be parsed (%s)." % type(exc).__name__,
+               "A damaged or deliberately malformed archive can evade scanners; contents were not inspected", member=path, limits=["Archive contents are unknown."])
+        budget.note("unsupported:malformed_tar:%s" % where)
+        summ["status"] = "unsupported"
+        return summ
+    flagged = {"path_traversal": [], "absolute_path": [], "control_or_bidi_characters": [], "very_long_name": []}
+    execs, mism, seen, symlinks, links, link_bad, special, perm, size_bad, thru = [], [], {}, set(), [], [], [], [], [], []
+    arch_used = reads = nested_done = 0
+    malformed = False
+    with tf:
+        while True:
+            if budget.expired():
+                partial("attachment_time_limit")
+                break
+            try:
+                ti = tf.next()
+            except Exception as exc:
+                malformed = True
+                cx.add("archive", "malformed_archive", "confirmed_observation", "medium", 0.7, {"error": type(exc).__name__, "entries_before_error": summ["entries"]},
+                       "The TAR stream became unreadable after %d member(s) (%s)." % (summ["entries"], type(exc).__name__),
+                       "Truncated or malformed archives can hide later content; the remainder was not inspected", member=path, limits=["Members after the error were not examined."])
+                partial("tar_stream_incomplete")
+                break
+            if ti is None:
+                break
+            summ["entries"] += 1
+            if summ["entries"] > MAX_ARCHIVE_MEMBERS:
+                partial("archive_member_limit")
+                cx.add("archive", "excessive_entries", "confirmed_observation", "medium", 0.7, {"limit": MAX_ARCHIVE_MEMBERS},
+                       "The archive has more than %d members; only the first %d were examined." % (MAX_ARCHIVE_MEMBERS, MAX_ARCHIVE_MEMBERS),
+                       "A very large member count is used for resource exhaustion and to hide content", member=path, limits=["Members beyond the limit were not examined."])
+                break
+            summ["entries_examined"] += 1
+            mname = ti.name
+            mpath = (path + "!" if path else "") + mname
+            norm = "/".join(p for p in re.split(r"[\\/]", mname) if p not in ("", "."))
+            for f in _bad_member_name(mname):
+                if f != "very_long_name":
+                    flagged[f].append(mname)
+            if len(mname) > MAX_NAME_CHARS:
+                flagged["very_long_name"].append(mname)
+            kind = "symlink" if ti.issym() else "hardlink" if ti.islnk() else "dir" if ti.isdir() else "special" if (ti.ischr() or ti.isblk() or ti.isfifo()) else "file"
+            parts = norm.split("/")
+            if any("/".join(parts[:i]).lower() in symlinks for i in range(1, len(parts))):
+                thru.append(mname)
+            seen.setdefault(norm.lower(), []).append((mname, kind, ti.size if kind == "file" else 0))
+            if kind in ("symlink", "hardlink"):
+                summ["links"] += 1
+                links.append({"member": _safe(mname, 100), "type": kind, "target": _safe(ti.linkname, 100)})
+                if _link_escapes(norm, ti.linkname, kind == "hardlink") or any(f in ("path_traversal", "absolute_path") for f in _bad_member_name(ti.linkname)):
+                    link_bad.append({"member": _safe(mname, 100), "type": kind, "target": _safe(ti.linkname, 100)})
+                if kind == "symlink":
+                    symlinks.add(norm.lower())
+            elif kind == "special":
+                special.append((mname, "char" if ti.ischr() else "block" if ti.isblk() else "fifo"))
+            if kind != "file":
+                continue
+            if ti.issparse():                       # GNU/PAX sparse member: content is never read or reconstructed; explicit gap, archive partial
+                budget.note("sparse_member_not_inspected:%s" % _safe(mpath, 40))
+                summ["status"] = "partial"
+                cx.add("archive", "sparse_member_not_inspected", "unsupported_inspection", "low", 0, {"member": _safe(mname, 120), "logical_size": ti.size},
+                       "Sparse TAR member %s was not inspected: its content was neither read nor reconstructed." % _safe(mname, 80),
+                       "The content of this member is unknown; this is a gap, not a clean result", member=mpath, key=mname,
+                       limits=["Sparse members are not supported; only the member header was examined."])
+                continue
+            summ["declared_uncompressed_total"] += max(ti.size, 0)
+            if ti.mode & 0o6000:
+                perm.append((mname, oct(ti.mode & 0o7777)))
+            if ti.offset_data + ti.size > len(data):
+                size_bad.append((mname, ti.size, max(0, len(data) - ti.offset_data)))
+            if ti.size <= 0:                         # ordinary zero-length file: nothing to read
+                continue
+            e, bname = _ext(mname), _base(mname)
+            if e in _EXEC_EXT + _SCRIPT_EXT:
+                execs.append(mname)
+            avail = max(0, min(ti.size, len(data) - ti.offset_data))
+            take = min(avail, MAX_MEMBER_BYTES)
+            if reads >= MAX_MEMBER_READS:
+                partial("member_read_limit")
+                continue
+            if arch_used + take > MAX_ARCHIVE_DECOMPRESSED or not budget.take(take):
+                partial("archive_decompressed_bytes_limit")
+                continue
+            reads += 1
+            summ["member_reads"] = reads
+            arch_used += take
+            mb = bytes(data[ti.offset_data:ti.offset_data + take])
+            ident = identify(mb[:HEAD], mname)
+            if ident["family"] == "executable" and e not in _EXEC_EXT:
+                mism.append((mname, ident["type"]))
+            if avail > MAX_MEMBER_BYTES:
+                partial("member_over_read_limit")
+                _name_checks(cx, bname, ident, "", member=mpath)
+                continue
+            is_arch = ident["type"] in _ARCHIVE_TYPES or e in _ARCH_EXT
+            if is_arch and depth + 1 >= MAX_DEPTH:
+                partial("archive_depth_limit")
+                _name_checks(cx, bname, ident, "", member=mpath)
+                continue
+            if is_arch and (nested_done >= MAX_NESTED or budget.nested >= MAX_NESTED):
+                partial("nested_archive_limit")
+                _name_checks(cx, bname, ident, "", member=mpath)
+                continue
+            if is_arch:
+                nested_done += 1
+                budget.nested += 1
+                summ["nested_archives"] += 1
+            _inspect_bytes(cx, mb, bname, "", depth + 1, budget, mpath, nested=True)
+            _html_member(cx, bname, mb, mpath, budget)
+    dup = {k: v for k, v in seen.items() if len(v) > 1}
+    if dup:
+        conflict = [k for k, v in dup.items() if len({t for _, t, _ in v}) > 1 or len({sz for _, _, sz in v}) > 1]
+        cx.add("archive", "duplicate_member_paths", "confirmed_observation", "high" if conflict else "medium", 0.85,
+               {"duplicate_paths": len(dup), "conflicting": len(conflict), "examples": [_safe(v[0][0], 100) for v in list(dup.values())[:5]]},
+               "%d member path(s) appear more than once%s." % (len(dup), " with differing type or size" if conflict else ""),
+               "Later members can silently overwrite earlier ones when unpacked; conflicting duplicates are used to show one thing to a scanner and another to the user", member=path)
+    if links:
+        cx.add("archive", "link_entries", "confirmed_observation", "medium", 0.85, {"count": len(links), "examples": links[:5]},
+               "Archive contains %d symlink/hardlink member(s); links were recorded, never followed." % len(links), "Links can redirect writes outside the extraction folder when unpacked by a vulnerable tool", member=path)
+    if link_bad:
+        cx.add("archive", "link_target_escape", "confirmed_observation", "high", 0.9, {"count": len(link_bad), "examples": link_bad[:5]},
+               "%d link member(s) point to an absolute path or outside the archive root." % len(link_bad), "A classic archive-extraction escape primitive; the target was not resolved or opened", member=path)
+    if thru:
+        cx.add("archive", "symlink_path_write", "confirmed_observation", "high", 0.9, {"count": len(thru), "examples": [_safe(x, 100) for x in thru[:5]]},
+               "%d member path(s) pass through an earlier symlink member of the same archive." % len(thru), "Writing through a symlink can place files outside the extraction folder; nothing was extracted", member=path)
+    if special:
+        cx.add("archive", "special_file_member", "confirmed_observation", "medium", 0.85, {"count": len(special), "examples": [{"member": _safe(n, 100), "type": t} for n, t in special[:5]]},
+               "Archive contains device or FIFO member(s).", "Special files are not expected in mail attachments", member=path)
+    if perm:
+        cx.add("archive", "setuid_setgid_member", "confirmed_observation", "medium", 0.85, {"count": len(perm), "examples": [{"member": _safe(n, 100), "mode": m} for n, m in perm[:5]]},
+               "Archive contains %d member(s) with setuid/setgid permission bits." % len(perm), "Privilege bits in a delivered archive are unusual; the files were not unpacked", member=path)
+    if size_bad:
+        cx.add("archive", "declared_size_inconsistent", "confirmed_observation", "medium", 0.85,
+               {"count": len(size_bad), "examples": [{"member": _safe(n, 100), "declared": d, "available": a} for n, d, a in size_bad[:5]]},
+               "%d member(s) declare more bytes than the archive contains." % len(size_bad), "Declared sizes cannot be trusted; the archive is truncated or its headers are false", member=path)
+        partial("declared_size_inconsistent")
+    _zip_findings(cx, summ, flagged, [], execs, [], mism, path)
+    return summ
+
+
+def _gzip_forensics(cx, data, name, depth, budget, path=None):
+    """Bounded gzip inspection: inflate to at most the per-archive/per-attachment cap, then inspect the result (TGZ -> TAR) in memory."""
+    summ = {"depth": depth, "entries": None, "compressed_total": len(data), "declared_uncompressed_total": None, "max_ratio": 0.0, "nested_archives": 0,
+            "detected_type": "gzip", "status": "inspected"}
+    where = _safe(path or name, 40)
+    if depth >= MAX_DEPTH:
+        budget.note("archive_depth_limit:%s" % where)
+        summ["status"] = "partial"
+        return summ
+    cap = min(MAX_ARCHIVE_DECOMPRESSED, MAX_TOTAL_DECOMPRESS - budget.decompressed)
+    if cap <= 0 or budget.expired():
+        budget.note("decompression_budget_limit" if cap <= 0 else "attachment_time_limit")
+        summ["status"] = "partial"
+        return summ
+    out, state, d = _gunzip_bounded(data, cap)
+    if state == "corrupt":
+        cx.add("archive", "malformed_archive", "confirmed_observation", "medium", 0.7, {"error": "zlib_error"}, "The gzip stream is corrupt and could not be inflated.",
+               "A damaged or deliberately malformed stream can evade scanners; contents were not inspected", member=path, limits=["Compressed content is unknown."])
+        budget.note("unsupported:corrupt_gzip:%s" % where)
+        summ["status"] = "unsupported"
+        return summ
+    budget.take(len(out))
+    summ["declared_uncompressed_total"] = len(out)
+    ratio = len(out) / max(len(data), 1)
+    summ["max_ratio"] = round(ratio, 1)
+    if state == "over_limit":
+        budget.note("archive_decompressed_bytes_limit:%s" % where)
+        summ["status"] = "partial"
+        cx.add("archive", "decompression_limit_reached", "suspicious_indicator", "medium", 0.6, {"limit_bytes": cap, "compressed_bytes": len(data), "minimum_ratio": round(cap / max(len(data), 1), 1)},
+               "Inflating the gzip stream reached the %d byte limit; the rest was not decompressed." % cap,
+               "Either a very large legitimate file or a decompression bomb; the remainder was NOT inspected", [{"label": "output limit reached while inflating", "basis": "observed"}], member=path,
+               limits=["Only the first %d decompressed bytes were inspected." % cap])
+    elif state == "truncated":
+        budget.note("gzip_stream_incomplete:%s" % where)
+        summ["status"] = "partial"
+        cx.add("archive", "truncated_gzip", "confirmed_observation", "medium", 0.8, {"decompressed_bytes": len(out)}, "The gzip stream ends before its end-of-stream marker.",
+               "Truncated streams hide content; only the data before the break was inspected", member=path, limits=["Data after the truncation point does not exist or was not decodable."])
+    if state != "over_limit" and len(out) >= 1024 * 1024 and ratio >= RATIO_LIMIT:
+        cx.add("archive", "suspicious_compression_ratio", "suspicious_indicator", "high" if ratio >= 10 * RATIO_LIMIT else "medium", 0.65,
+               {"compressed_bytes": len(data), "decompressed_bytes": len(out), "ratio": round(ratio, 1), "ratio_limit": RATIO_LIMIT},
+               "The gzip stream inflates by %.0f:1 (limit %d:1)." % (ratio, RATIO_LIMIT), "A very high ratio is characteristic of a decompression bomb", [{"label": "ratio >= %d:1" % RATIO_LIMIT, "basis": "derived"}], member=path)
+    if state == "complete" and getattr(d, "unused_data", b""):
+        summ["status"] = "partial"
+        budget.note("gzip_trailing_data_not_inspected:%s" % where)
+        cx.add("archive", "gzip_trailing_data", "suspicious_indicator", "medium", 0.7, {"trailing_bytes": len(d.unused_data)},
+               "%d byte(s) follow the end of the gzip stream (another member or appended data)." % len(d.unused_data),
+               "Appended data or extra gzip members can hide content; the trailing bytes were NOT inspected", member=path, limits=["Trailing bytes were not decompressed or analysed."])
+    elif state == "complete" and len(data) >= 4 and (len(out) & 0xFFFFFFFF) != int.from_bytes(data[-4:], "little"):
+        cx.add("archive", "declared_size_inconsistent", "confirmed_observation", "medium", 0.85, {"declared_isize": int.from_bytes(data[-4:], "little"), "observed": len(out)},
+               "The gzip trailer size does not match the inflated length.", "Declared sizes cannot be trusted", member=path)
+    gname = _gzip_name(data)
+    if gname:
+        fl = [f for f in _bad_member_name(gname) if f != "very_long_name"]
+        if fl:
+            cx.add("archive", "gzip_original_name_suspicious", "confirmed_observation", "medium", 0.8, {"original_name": _safe(gname, 100), "flags": fl},
+                   "The gzip header's original filename contains %s." % ", ".join(fl), "Header names are untrusted; nothing was written to disk", member=path)
+    if not out:
+        return summ
+    low = str(name).lower()
+    inner = _base(gname) if gname and not [f for f in _bad_member_name(gname)] else (name[:-3] if low.endswith(".gz") else name[:-4] + ".tar" if low.endswith(".tgz") else name + ".out")
+    inner = _base(inner) or "decompressed"
+    itype = identify(out[:HEAD], inner)["type"]
+    ipath = (path + "!" if path else "") + inner
+    ident, extra = _inspect_bytes(cx, out, inner, "", depth + 1 if itype == "gzip" else depth, budget, ipath, nested=True)
+    summ["inner_type"] = ident["type"]
+    inner_ar = extra.get("archive") if isinstance(extra.get("archive"), dict) else {}
+    summ["entries"] = inner_ar.get("entries")
+    if inner_ar.get("status") in ("partial", "unsupported") and summ["status"] == "inspected":
+        summ["status"] = inner_ar["status"]
+    summ["nested_archives"] += inner_ar.get("nested_archives", 0) or 0
+    _html_member(cx, inner, out, ipath, budget)
+    return summ
+
+
 def _inspect_bytes(cx, data, name, ctype, depth, budget, path=None, nested=False):
     ident = identify(data, name)
     if nested:
@@ -719,11 +1032,15 @@ def _inspect_bytes(cx, data, name, ctype, depth, budget, path=None, nested=False
         _rtf_forensics(cx, data, name)
     elif ctyp == "script":
         _script_forensics(cx, data, name, ident, path)
-    elif ctyp in ("rar", "7z", "gzip", "cab", "iso", "tar"):
+    elif ctyp == "tar":
+        return ident, {**rej_extra, "archive": _tar_forensics(cx, data, name, depth, budget, path)}
+    elif ctyp == "gzip":
+        return ident, {**rej_extra, "archive": _gzip_forensics(cx, data, name, depth, budget, path)}
+    elif ctyp in ("rar", "7z", "cab", "iso"):
         budget.note("unsupported:%s_contents:%s" % (ctyp, _safe(path or name, 40)))
         cx.add("archive", "unsupported_archive_format", "unsupported_inspection", "low", 0, {"detected_type": ctyp, "signature_basis": ident["basis"]},
                "%s archives are identified by structure but their contents were NOT inspected by this engine." % ctyp.upper(), "Contents were not inspected and are unknown; this is a gap, not a clean result", member=path,
-               limits=["No entry listing, encryption check or nested inspection for this format."])
+               limits=["No entry listing, encryption check or nested inspection for this format (no standard-library parser; optional third-party parsers are not used)."])
         return ident, {"archive": {"status": "unsupported", "detected_type": ctyp}}
     elif ctyp in ("pe", "mz_unverified"):
         facts = _pe_facts(data)
@@ -805,7 +1122,7 @@ def _empty(status="not_applicable"):
 _LIMITATIONS = [
     "Static inspection only: attachments were never executed, opened by an application, rendered, extracted to disk or fetched; macros, scripts and document actions were not run.",
     "A byte signature or heuristic is an observation or indicator, not a malware verdict; this engine does not detect malware.",
-    "Supported container inspection: ZIP (incl. OOXML/JAR), PDF token scan, legacy Office/RTF markers, script heuristics. RAR, 7z, gzip, CAB, ISO and TAR are identified by structure only (contents not inspected, result partial); encrypted content, compressed PDF object streams and VBA code are not decoded.",
+    "Supported container inspection: ZIP (incl. OOXML/JAR), PDF token scan, legacy Office/RTF markers, script heuristics. RAR, 7z, CAB and ISO are identified by structure only (contents not inspected, result partial); TAR, GZIP and TGZ are inspected in memory within the stated limits; encrypted content, compressed PDF object streams and VBA code are not decoded.",
     "Declared archive sizes and ratios are header values and can be false; nested archives are opened only within the stated limits.",
     "No findings means nothing suspicious was found in what could be inspected; unsupported or truncated inspection makes the result partial and is never a clean result.",
 ]
@@ -839,6 +1156,7 @@ def _analyze(raw, parsed):
                 break
         before = len(findings)
         budget.decompressed, budget.nested = 0, 0          # decompression and nesting budgets apply per attachment
+        budget.deadline = time.monotonic() + MAX_SECONDS   # wall-clock budget per attachment
         try:
             summ = _inspect_attachment(i, a, ctype, findings, budget)
         except Exception as exc:
