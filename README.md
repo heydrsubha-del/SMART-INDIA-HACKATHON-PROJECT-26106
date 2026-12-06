@@ -1207,3 +1207,28 @@ Session scope only (no global database); timestamps shown are sender-controlled 
 
 ### Implementation files
 `thql.py` (language and execution), `thql_ui.py` (panel), `app.py` (dossier integration).
+
+## Phase 8.9 — Threat Hunting Automation & Scheduled Retro-Hunt
+
+> **Leads, not conclusions.** Saved hunts are THQL queries that can be re-run on demand or on an opt-in schedule, with a comparison against the previous run. Nothing here changes a score or verdict, blocks an address, deletes mail or takes any incident-response action; the analyst reviews and acknowledges.
+
+### Where it appears
+Analysed-email dossier → **Threat Hunting Automation** (section 12, directly after THQL). It offers a dashboard (saved/enabled/due/failed/unread), analyst notifications, a saved-hunt table, create/edit/duplicate/enable-disable/delete (delete needs an explicit confirmation), **Run now**, execution history, per-run findings and Markdown/JSON export of one run.
+
+### How hunts run (reuse, not duplication)
+Every query is validated by `thql.parse()` and executed by `thql.run()` with all THQL limits (characters, conditions, results, records, memory rows, 2 s budget, read-only memory access). Email hunts search this session's analysed emails; memory hunts search the same `threat_intel` store Retro-Hunt uses, through dedicated connections that are opened only for memory hunts and closed in a `finally`. No SQL is built from query text and there is no `eval`/`exec`.
+
+### Scheduling
+Streamlit has no resident scheduler, so none is simulated: no threads, timers or loops. A hunt is **due** when it is enabled, its frequency is not manual (every hour, 6 h, 12 h, daily, weekly) and its stored next-due time has passed. Due hunts run only when (1) the page is open and active and (2) the analyst ticked *Run due scheduled hunts automatically while this page is open* (off by default). A session checks at most every 30 s and runs at most 2 due hunts per check. Overlap is prevented in SQLite by an atomic claim (`UPDATE ... WHERE lock_token IS NULL OR stale`), so Streamlit reruns and other sessions sharing the database cannot run the same hunt twice; a crashed run's claim expires after 300 s. An email hunt with no analysed emails is not run (it waits) rather than recorded as an empty result. Next-due is set from the completion time; manual runs also reset it.
+
+### Change detection
+Identity = `sha256(dataset|record_id)`; the attribute digest covers matched evidence (field, condition, value), score, level and campaign id, never timestamps, labels, ordering or source text. A run is compared only with the newest comparable run of the same normalised query and dataset. Statuses: baseline (first run; not reported as new), new, changed, unchanged, gone, plus the uncertain ones: *possibly new* (the earlier run was incomplete), *absent, unverified* (either run incomplete, or an email hunt saw a different set of emails) and *not comparable* (no usable record id). Editing a query to mean something else starts a new baseline.
+
+### Persistence (additive)
+Four tables created lazily with `CREATE TABLE IF NOT EXISTS` in the visitor's own threat-memory database (per visitor in multi-user mode): `ha_hunts`, `ha_runs`, `ha_findings`, `ha_notifications`. No existing table or column is altered, so no migration is required. Bounds: 50 hunts; 50 run summaries per hunt; finding rows only for the newest 3 comparable runs per hunt (≤200 each, compact evidence, no email bodies); 200 notifications. Notification text carries counts, the hunt name and the run id, not email content. Corrupted rows degrade to safe defaults (an unknown frequency is treated as manual; an invalid stored query records a failed run).
+
+### Known limitations
+Scheduling needs an open page and the opt-in; hunts do not run while nobody is using the app. In single-user mode the hunt tables are shared by every session using that database; email hunts use the analysed emails of the session that runs them, so scheduled email hunts are only comparable between runs over the same emails. Memory hunts search only the newest memory rows per database, and absence is never asserted from incomplete runs. THQL fields, limits and caveats apply unchanged. Independent verification is pending.
+
+### Implementation files
+`hunt_automation.py` (store, scheduler, execution, comparison, export), `hunt_automation_ui.py` (panel), `app.py` (import and section 12).

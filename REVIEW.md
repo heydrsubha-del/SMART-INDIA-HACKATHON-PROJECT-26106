@@ -310,34 +310,44 @@ This records the CI workflow result only. It does not imply live-network, Supaba
 
 ## Phase 8.8 — Threat Hunting Query Language (THQL)
 
-**Implementation status:** THQL is present on `main`. The latest checked commit is `d0e0443a8d69d48c067ba8244d306c05dce0a7a4`. Independent focused verification identified one remaining threat-memory deadline edge case; the correction and a dedicated regression suite are prepared locally but are **not yet pushed**.
+**Implementation status:** implemented in the working tree; **not verified**. No tests, compilation checks, security scans or benchmarks were run by the implementer, and no automated tests were added in this phase. Independent verification is pending.
 
 **Scope:**
-- `thql.py`: tokenizer, recursive-descent parser, AST, field/operator/type validation, bounded in-memory executor, provenance-carrying results, Markdown export. Allow-listed fields; ambiguous same-level AND/OR is rejected; no `eval`/`exec`, regex or query-built SQL. Threat memory uses a fixed parameterised SELECT over caller-owned read-only connections.
-- `thql_ui.py` and `app.py`: analyst query panel with editor, templates, validation, bounded result table, evidence details and Markdown download. Connections opened for memory queries are closed by the UI.
-- Reuses `retro_hunt._case_artifacts`, threat-memory records, cached Campaign Timeline identifiers and Entity Graph metadata. THQL does not change threat scores or verdicts.
+- `thql.py`: tokenizer, recursive-descent parser, AST, field/operator/type validation, bounded in-memory executor, provenance-carrying results, Markdown export. Allow-listed fields only; AND/OR mixing at one level is rejected as ambiguous; no `eval`/`exec`, no regex, no SQL built from query text (one fixed parameterised `SELECT ... LIMIT ?` over injected read-only connections).
+- `thql_ui.py` and `app.py`: panel (section 11) with editor, run/clear, templates, syntax guide, live validation, result table, evidence details and Markdown download. Wrapped in try/except.
+- Reuses `retro_hunt._case_artifacts` for domain/IP semantics, the Retro-Hunt `threat_intel` store, Unified Campaign Timeline ids (when cached) and Entity Graph shared-entity counts. No scoring, verdict, Retro-Hunt, timeline or entity-graph logic was changed.
 
-**Issue found and local correction prepared:** `load_memory()` checked the deadline before `fetchmany()` and between batches, but not after the final `fetchmany()` call. A fetch that crossed the deadline while returning the final capped batch could be reported as a memory-load success and only later appear as an evaluation timeout. The local corrective patch checks the deadline after every returned batch, including the final batch (and after an empty final fetch), while preserving rows already fetched and the one shared deadline. This is in `thql.py` in the handoff package and has not yet been pushed.
+**Points for independent verification:**
+- Parser rejection of malformed, ambiguous, over-long, over-nested and over-complex queries; operator/type validation; missing-field and multi-valued semantics as documented.
+- Limits (characters, tokens, depth, conditions, results, records, memory rows, time budget) and truncation/timeout flags.
+- Absence of SQL injection paths and of mutation of input cases (`_thql_art` / `_thql_campaign` are set on copies only).
+- Fixed widget keys (`thql_panel_*`): confirm the panel is rendered once per run and does not interfere with other panels or Streamlit reruns.
+- Memory-dataset connection handling: connections are opened per run by the panel and closed in a `finally`; `load_memory` sets `PRAGMA query_only`, closes cursors and counts failed databases (surfaced as notices).
+- Corrective patch: extraction failures (including Retro-Hunt artifact extraction) propagate and mark the field failed; evaluation is three-valued so capped, truncated or failed fields yield unknown (never a match, and `NOT` cannot turn them into one); truncation of long text is tracked; threat-memory loading honours the execution deadline (progress handler, bounded fetch batches, timeout reported separately from unreadable databases (`memory_load_timed_out`, `evaluation_timed_out`, `memory_rows_loaded`; one shared deadline, never reset, so loaded rows may be only partly evaluated and the UI/Markdown state loaded vs evaluated counts); cursors closed and the handler removed in `finally`, connections still closed by the caller).
+- Hardening pass: empty-string values rejected, empty/whitespace values treated as missing, execution deadline enforced inside field extraction, campaign ids only from a timeline whose fingerprint matches the current emails, Markdown export escapes untrusted text.
 
-**Dedicated THQL regression suite:** `test_thql.py` is newly prepared (41 tests). Local command:
+**Limitations:** session-scoped; QR/HTML-smuggling findings not queryable; sender-controlled Date headers; time limit checked per record; matches are leads, not attribution.
 
-```bash
-python -m pytest -q test_thql.py
-```
+**Disposition:** Do not record Phase 8.8 as tested or complete until independent verification has been performed.
 
-Result: **41 passed**. Coverage includes tokenizer/parser validation and limits, dataset separation, operators and parentheses, missing and multi-valued fields, three-valued uncertainty, capped/truncated/failed fields, extractor errors, original-record immutability, evidence provenance, result/record limits, parameterised read-only SQLite memory access, SQL-payload handling, evaluation and memory-load timeouts, final-fetch deadline handling, Markdown escaping, Streamlit widget-key uniqueness and memory-connection cleanup.
+## Phase 8.9 — Threat Hunting Automation & Scheduled Retro-Hunt
 
-**Additional local regression results** (on the available project snapshot with the current THQL source overlaid):
-- `test_attack_dna.py test_entity_graph.py`: **224 passed, 339 subtests passed**.
-- `test_campaign_timeline.py test_retro_hunt.py test_campaign_intel.py`: **125 passed**.
-- `test_supabase_package_integrity.py test_indicator_label_regression.py test_indicator_validation_parity.py`: **31 passed** using the available five CSV audit inputs.
-- `test_evidence_integration.py`: **105 passed, 3 skipped, 330 subtests passed**.
-- `test_ui_feedback_static.py test_report_consistency.py test_report_hardening.py`: **54 passed**.
+**Implementation status:** implemented in the working tree; **not verified**. No tests, compilation checks, security scans or benchmarks were run by the implementer, and no test files were added or changed in this phase. Independent verification is pending.
 
-**Latest remote CI baseline:** GitHub Actions run [#286 — Security and Tests](https://github.com/heydrsubha-del/SMART-INDIA-HACKATHON-PROJECT-26106/actions/runs/47704161478), for commit `d0e0443a8d69d48c067ba8244d306c05dce0a7a4`, completed successfully. It reports **2,019 passed, 1 skipped, and 1,633 subtests passed**. Python compileall, the dependency audit and Bandit's blocking high-severity scan also succeeded. The public workflow explicitly excludes the three private-corpus modules above, so those 31 tests are not part of the 2,019 CI passes. This CI run predates the local `thql.py` correction and the new `test_thql.py`; a fresh CI run after pushing those files is required.
+**Scope:**
+- `hunt_automation.py`: saved-hunt CRUD, opt-in due-hunt scheduler (DB-level atomic claim, stale-claim expiry, no threads), execution through `thql.parse`/`thql.run`, deterministic comparison (`compare_runs`, `fingerprint`, `attr_digest`), history, notifications, Markdown/JSON export. Additive tables `ha_hunts`, `ha_runs`, `ha_findings`, `ha_notifications`; fixed parameterised SQL only.
+- `hunt_automation_ui.py` and `app.py`: panel (section 12) wrapped in try/except; automatic runs are off by default and bounded (30 s between checks, 2 hunts per check).
+- THQL, Retro-Hunt, scoring, verdicts, timeline, entity graph and existing tables are unchanged.
 
-**Local full-suite limitation:** a complete local `pytest -q` run was not completed in this environment. The supplied full-project ZIP omitted `samples/phishing_credential.eml`, which was restored from the current GitHub branch for local testing; subsequent broad local runs exceeded the 200-second execution cap. The related modules listed above were run separately. `test_investigation_agent.py` also did not finish within that local execution cap. This is not recorded as a test failure, but it remains a local verification limitation; the current remote CI baseline passed its configured suite.
+**Points for independent verification:**
+- Claim logic: two connections racing for one hunt; stale-claim recovery; claim released in `finally` on success, failure and recording error; delete refused while claimed.
+- `compare_runs` truth table: first run = baseline; new vs possibly_new (earlier run incomplete); changed vs unchanged; gone vs unverified_absent (incomplete run or different email set); uncertain for missing/duplicate record ids; independence from result order and timestamps.
+- Baseline selection ignores failed runs and runs of a different normalised query/dataset; pruning never removes the baseline's findings (findings kept for the newest 3 comparable runs).
+- Memory connections are created only for memory hunts and closed in `finally`; email hunts with no analysed emails return `no_data` without recording a run.
+- Failed, timed-out and incomplete runs create the right notifications; notification text contains no email content; Markdown export escapes untrusted text.
+- Corrupted rows (bad frequency, empty query, missing fields) and database errors do not break other panels; widget keys (`hunt_auto_panel_*`) and `st.rerun()` flashes do not interfere with the THQL panel.
+- Existing source-slice tests that scan `app.py` end at the THQL panel marker; confirm section 12 (which calls `get_connection`) stays outside those slices.
 
-**Remaining limitations:** session-scoped; only the newest 5,000 threat-memory rows per database; text values are capped at 4,096 characters; a single extractor call cannot be interrupted; QR/HTML-smuggling findings are not queryable; sender-controlled Date headers remain untrusted timestamps; matches are investigation leads, not attribution.
+**Limitations:** no background service (open page plus opt-in required); single-user databases are shared across sessions; email hunts compare only like-for-like email sets; memory hunts see only the newest rows; a match is a lead, not attribution.
 
-**Disposition:** The focused THQL suite and selected integrations pass with the local correction. Copy `thql.py` and `test_thql.py` to the repository root (and this updated `REVIEW.md`), then push and rerun GitHub Actions. **Do not mark Phase 8.8 complete or begin Phase 8.9 until the fresh workflow run is green.**
+**Disposition:** Do not record Phase 8.9 as tested or complete until independent verification has been performed.

@@ -302,6 +302,7 @@ import operator_detection_ui                # Phase 7: common operator panel (di
 import thread_reconstruction, thread_ui      # Phase 8: email thread reconstruction (local, deterministic, display-only)
 import campaign_timeline, campaign_timeline_ui      # Phase 8.7: unified campaign timeline (local, deterministic, display-only)
 import thql, thql_ui      # Phase 8.8: Threat Hunting Query Language (local, read-only search; never changes a score)
+import hunt_automation, hunt_automation_ui      # Phase 8.9: saved hunts, opt-in scheduled runs, change detection (reuses THQL; never changes a score)
 from classifier import (
     load_or_train,
     maybe_retrain_from_feedback,
@@ -15221,6 +15222,30 @@ if active_panel == "Forensic Report":
                 thql_ui.render(st, "thql_panel", _th_cases, _th_conns, _th_map, table=lambda _df: _render_polished_table(tone="#f59e0b", df=_df))
             except Exception:
                 st.caption("The THQL panel could not be displayed for this message.")
+
+            # Phase 8.9: Threat Hunting Automation (saved THQL hunts, opt-in due-hunt checks while the page is open, change detection).
+            try:
+                _num_head(12, "Threat Hunting Automation", "#f59e0b",
+                          "Saved hunts \u00b7 opt-in schedules \u00b7 what changed since the last run \u00b7 leads, not conclusions \u00b7 never changes the score")
+                _ha_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r]
+                _ha_tl = st.session_state.get("campaign_timeline_cache")
+                _ha_sig = campaign_timeline.input_fingerprint(_ha_cases, st.session_state.get("thread_reconstruction"))
+                _ha_map = (thql_ui.campaign_map_from_timeline(_ha_tl[1])
+                           if _ha_sig is not None and isinstance(_ha_tl, tuple) and len(_ha_tl) == 2 and _ha_tl[0] == _ha_sig else {})
+
+                def _ha_conns():
+                    _out = []
+                    for _sh in ((False, True) if MULTIUSER else (False,)):
+                        try:
+                            _out.append(get_connection(shared=_sh))
+                        except Exception:
+                            pass
+                    return _out
+
+                hunt_automation_ui.render(st, "hunt_auto_panel", lambda: get_connection(shared=False), _ha_cases, _ha_conns, _ha_map,
+                                          table=lambda _df: _render_polished_table(tone="#f59e0b", df=_df))
+            except Exception:
+                st.caption("The threat hunting automation panel could not be displayed for this message.")
 
             st.caption(f"SHA-256 Cryptographic Evidence Hash: `{sel_hash}`")
 
