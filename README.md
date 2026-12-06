@@ -1053,3 +1053,26 @@ Extends `attachment_forensics.py` (no new module, no new dependency; standard-li
 **Known limitations:** only the first stream of a concatenated BZIP2/XZ file is inspected; trailing bytes (including XZ stream padding) are reported, never analysed; the standard library does not distinguish a checksum failure from other corruption, so both are reported as one uninspected corrupt stream; BZIP2 declares no size and XZ index/size mismatches are rejected by `lzma` as corrupt, so no separate declared-size finding exists for these formats; the deadline is checked between decoder steps (at most 1 MiB of output or 64 KiB of input each), not inside a step, and inspection of the decompressed content outside TAR member loops (single-file ZIP, PDF, script, HTML scans) is bounded by size limits rather than re-checked against the deadline; an XZ stream using no integrity check (`CHECK_NONE`) cannot be integrity-verified; heuristics remain unexercised rules, not a malware verdict. Unsupported or incomplete inspection is always uncertain and never clean.
 
 **Verification status:** verified locally on Python 3.12 (see REVIEW.md for commands and results): attachment-forensics, HTML-smuggling and evidence-integration tests, the CI-equivalent full suite, `compileall`, Bandit (`-lll`) and pip-audit. CodeQL and the private SQL-export corpus tests were not available.
+
+## Phase 8.7 — Unified Campaign Timeline
+Evidence-driven chronology, not attribution. The timeline groups observations into a readable sequence for analyst review. A grouping or relationship does not establish common ownership, coordination, or attacker identity, and the timeline does not alter the email threat score or verdict.
+
+Algorithmistic includes a Unified Campaign Timeline over the analysed emails retained in the current session. It presents evidence-linked observations in chronological context and connects them to the available thread-reconstruction context. The feature is designed to make related activity easier to inspect without turning correlation into attribution.
+Design and safeguards
+- Input validation and deterministic processing: timeline inputs are validated before processing. A deterministic input fingerprint supports session caching; when a reliable fingerprint cannot be produced, the result is not cached.
+- Duplicate handling: identical full-content relationship records are collapsed. Conflicting records for the same message are retained and disclosed rather than silently overwritten.
+- Conservative conflict handling: disagreements in relationship class, confidence, or score are handled conservatively. A conflict is surfaced as uncertainty, not resolved by choosing the most favourable interpretation.
+- Bounded provenance: each observation retains a bounded list of originating messages, and each message retains a bounded number of distinct source records. The current caps are 25 originating messages per observation and 5 distinct records per message.
+- Explicit omission accounting: provenance truncation is disclosed with origin and record omission counts. A truncated provenance list must not be read as a complete record of all supporting messages.
+- Analyst-facing warnings: the timeline UI displays provenance truncation and relationship-conflict notes where applicable.
+- Fail-soft integration: the panel is isolated so a timeline rendering failure does not break the surrounding dossier.
+- No scoring side effects: the timeline is a presentation/correlation layer. It does not modify the machine score, verdict, or evidence source records.
+Where it appears
+Open the analysed-email dossier and expand Unified Campaign Timeline. The panel is built from the current session's successfully analysed messages and the session's thread-reconstruction result. It is session-scoped; it is not a global cross-user campaign database.
+Implementation files
+- `campaign_timeline.py` — input validation, deterministic fingerprinting, relationship de-duplication, conservative conflict handling, bounded provenance, and timeline construction.
+- `campaign_timeline_ui.py` — timeline presentation and provenance/conflict warnings.
+- `test_campaign_timeline.py` — regression coverage for validation, de-duplication, bounds, omission counts, conflict handling, determinism, and UI warnings.
+- `app.py` — dossier integration and session cache wiring.
+Interpretation limits
+The timeline is only as complete as the messages and records available in the current session. Missing messages, unavailable timestamps, conflicting source records, and provenance caps can limit chronology or context. Similarity, sequence, or a shared relationship is an investigative lead—not proof that two messages were sent by the same person or group.
