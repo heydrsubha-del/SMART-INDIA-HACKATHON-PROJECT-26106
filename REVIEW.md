@@ -341,6 +341,7 @@ This records the CI workflow result only. It does not imply live-network, Supaba
 
 **Hardening changes in this pass:**
 - Memory-hunt comparison corrected: `input_signature()` now returns `None` for memory and `None`/empty is never accepted as proof of identical input, so a memory hunt can no longer report `gone`; it reports `unverified`. Email hunts confirm `gone` only when both runs are complete and saw the same email-id set.
+- Email disappearance proof is unavailable if any searched record lacks a stable id or ids repeat; filename fallback ids cannot establish identical input. Those disappearances remain `unverified`.
 - Baseline selection requires the same dataset, normalised query and compatibility key (`memory:<connections queried>` for memory); legacy runs without the key are never used. Campaign id was removed from the attribute digest.
 - Claim is a compare-and-swap; stale and future-dated claims are recoverable and recorded as `abandoned`; a script interruption is recorded as `abandoned` and re-raised; failed runs retry after at most one hour; an unexpected exception still records a `failed` run.
 - A memory search that read no database is `failed`, not a successful empty run. Email hunts without analysed emails record one `skipped` run.

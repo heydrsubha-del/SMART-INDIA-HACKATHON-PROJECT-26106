@@ -439,11 +439,15 @@ def compare_runs(prev, cur, prev_complete, cur_complete, same_input):
 
 def input_signature(dataset, cases):
     """Identity of the data an EMAIL hunt saw (hash of the analysed email ids). Threat memory has no safe, consistent dataset signature
-    here (rows come from live, changing databases), so memory returns None: None never matches anything, including another None."""
+    here (rows come from live, changing databases), so memory returns None: None never matches anything, including another None.
+    An email signature is also unavailable if any searched record lacks a stable id; hashing blank ids could otherwise make distinct
+    datasets appear identical and incorrectly confirm a `gone` finding."""
     if dataset != "emails":
         return None
-    ids = sorted(str(c.get("scan_id") or c.get("_evidence_hash") or "") for c in _valid_cases(cases))
-    return hashlib.sha256("|".join(ids).encode("utf-8")).hexdigest()[:32]
+    ids = [str(c.get("scan_id") or c.get("_evidence_hash") or "").strip() for c in _valid_cases(cases)]
+    if any(not record_id for record_id in ids) or len(ids) != len(set(ids)):
+        return None
+    return hashlib.sha256(json.dumps(sorted(ids), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
 
 
 def _valid_cases(cases):
