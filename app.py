@@ -15204,7 +15204,10 @@ if active_panel == "Forensic Report":
                           "Readable, bounded evidence search \u00b7 matches are leads, not conclusions \u00b7 never changes the score")
                 _th_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r]
                 _th_tl = st.session_state.get("campaign_timeline_cache")
-                _th_map = thql_ui.campaign_map_from_timeline(_th_tl[1]) if isinstance(_th_tl, tuple) and len(_th_tl) == 2 else {}
+                _th_sig = campaign_timeline.input_fingerprint(_th_cases, st.session_state.get("thread_reconstruction"))
+                # campaign ids are used only when the cached timeline was built from exactly these analysed emails
+                _th_map = (thql_ui.campaign_map_from_timeline(_th_tl[1])
+                           if _th_sig is not None and isinstance(_th_tl, tuple) and len(_th_tl) == 2 and _th_tl[0] == _th_sig else {})
 
                 def _th_conns():
                     _out = []

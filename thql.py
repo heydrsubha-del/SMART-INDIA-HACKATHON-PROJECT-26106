@@ -23,14 +23,19 @@ Grammar (case-insensitive keywords):
               | FIELD "EXISTS" | FIELD "NOT" "EXISTS"
   value      := "string" | 'string' | number | true | false
 Precedence: parentheses > NOT > AND/OR (the latter two never share a level, so there is no implicit precedence to misread).
-Missing data: a comparison on a field with no value is simply false (including !=, NOT CONTAINS, NOT IN); use NOT EXISTS to find
-missing fields; an explicit NOT (...) negates the whole sub-expression. Text comparison is case-insensitive. Multi-valued fields
+Missing data: a value is missing when it is absent, None, or empty / whitespace-only text (never an empty-string value). A comparison on a
+field with no value is simply false (including !=, NOT CONTAINS, NOT IN); use NOT EXISTS to find missing fields. Evaluation is three-valued (true / false / unknown). A field is
+uncertain if it holds more than MAX_VALUES_PER_FIELD distinct values, has a text value longer than MAX_STRING_VALUE (only the start is
+compared) or its extraction failed: a condition that finds no match there is UNKNOWN, NOT keeps it unknown, and a record matches only if
+the whole query is true, so uncertainty is never evidence of absence (such records are counted as undecided); an explicit NOT (...) negates the whole sub-expression. Text comparison is case-insensitive and ignores surrounding blanks; CONTAINS is a plain substring test and its value may not be empty; inside quoted text only a backslash-escaped
+quote (of the quote character in use) and a doubled backslash are escapes, and control characters are rejected. Multi-valued fields
 (e.g. recipient.address): =, CONTAINS, IN and the numeric operators match if ANY value matches; !=, NOT CONTAINS, NOT IN need
 the field to exist and NO value to match.
 """
 from __future__ import annotations
 
 import ipaddress
+import math
 import time
 from email.utils import getaddresses, parseaddr
 
@@ -47,6 +52,9 @@ MAX_RESULTS = 200
 MAX_VALUES_PER_FIELD = 200
 MAX_EXEC_SECONDS = 2.0
 MAX_EVIDENCE_PER_RESULT = 12
+MAX_STRING_VALUE = 4096      # longest record text value evaluated
+MAX_MEMORY_CONNECTIONS = 4
+MEMORY_FETCH_BATCH = 500
 
 _KEYWORDS = {"and", "or", "not", "in", "contains", "exists", "true", "false"}
 _CMP = {"=", "!=", "<", "<=", ">", ">="}
@@ -74,24 +82,32 @@ def _ipn(x):
 
 
 def _art(rec):
+    """Retro-Hunt artifacts for one record. A failure is NOT converted into 'no artifacts': it propagates to _Rec.values(), which marks
+    the field failed (so absence is never asserted from it). The failure is remembered on the record copy so it is not retried."""
+    if rec.get("_thql_art_failed"):
+        raise RuntimeError("artifact extraction failed")
     if "_thql_art" not in rec:
         try:
             import retro_hunt
-            rec["_thql_art"] = retro_hunt._case_artifacts(rec)      # reuse Retro-Hunt's artifact extraction (same field labels)
+            doms, ips = retro_hunt._case_artifacts(rec)             # reuse Retro-Hunt's artifact extraction (same field labels)
+            if not isinstance(doms, list) or not isinstance(ips, list):
+                raise TypeError("unexpected artifact shape")
+            rec["_thql_art"] = (doms, ips)
         except Exception:
-            rec["_thql_art"] = ([], [])
+            rec["_thql_art_failed"] = True
+            raise
     return rec["_thql_art"]
 
 
 def _domains(labels):
     def f(rec):
-        return [(d, "Retro-Hunt artifact: " + lab) for raw, lab in _art(rec)[0] if (labels is None or lab in labels) for d in [_dom(raw)] if d]
+        return ((d, "Retro-Hunt artifact: " + lab) for raw, lab in _art(rec)[0] if (labels is None or lab in labels) for d in [_dom(raw)] if d)
     return f
 
 
 def _ips(labels):
     def f(rec):
-        return [(i, "Retro-Hunt artifact: " + lab) for raw, lab in _art(rec)[1] if (labels is None or lab in labels) for i in [_ipn(raw)] if i]
+        return ((i, "Retro-Hunt artifact: " + lab) for raw, lab in _art(rec)[1] if (labels is None or lab in labels) for i in [_ipn(raw)] if i)
     return f
 
 
@@ -101,7 +117,10 @@ def _p(rec, k):
 
 
 def _one(v, src):
-    return [(v, src)] if v not in (None, "") else []
+    """A value is MISSING when it is None, empty or whitespace-only text (never silently an empty-string value)."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return []
+    return [(v, src)]
 
 
 def _atts(rec):
@@ -119,11 +138,11 @@ def _ext(rec):
 
 
 def _rcpt(rec):
-    return [(a.lower(), "parsed.to") for _, a in getaddresses([str(_p(rec, "to") or "")]) if "@" in a]
+    return [(a.lower(), "parsed.to") for _, a in getaddresses([str(_p(rec, "to") or "")[:8192]]) if "@" in a][:MAX_VALUES_PER_FIELD + 1]
 
 
 def _num(v):
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
 def _strong(rec):
@@ -386,8 +405,12 @@ def _validate(node, used):
     if k == "contains":
         if typ not in _CONTAINS_OK or not isinstance(node[2], str):
             raise THQLError("CONTAINS needs a text field and a text value (%s)." % field)
+        if not node[2].strip():
+            raise THQLError("CONTAINS needs a non-empty text value (an empty value would match everything).")
         return
     for v in vals:
+        if isinstance(v, str) and not v.strip():
+            raise THQLError("Empty text values are not allowed; empty or missing fields are found with NOT EXISTS.")
         if typ == "str" and not isinstance(v, str):
             raise THQLError("Field %s is text: compare it with a quoted string." % field)
         if typ == "num" and (isinstance(v, bool) or not isinstance(v, (int, float))):
@@ -433,23 +456,64 @@ def render(node):
 
 
 # ---- execution -------------------------------------------------------------------------------------------------------
+class _TimeUp(Exception):
+    """Raised inside field extraction when the execution budget is exhausted."""
+
+
 class _Rec:
-    """Lazy, bounded per-record field values: field -> list[(value, provenance)] or None when the data is absent."""
-    def __init__(self, rec):
-        self.rec, self.cache = rec, {}
+    """Lazy, bounded per-record field values: field -> list[(value, provenance)], or None when the data is MISSING.
+    Values of the wrong type, empty text and non-finite numbers are dropped (treated as missing). A field is UNCERTAIN when it
+    has more than MAX_VALUES_PER_FIELD distinct values (`capped`), a text value longer than MAX_STRING_VALUE (`truncated`) or its
+    extractor failed (`failed`). Evaluation is three-valued: on an uncertain field a condition that finds no match is UNKNOWN, not
+    false, and NOT / negative operators keep it unknown, so a cap, truncation or failure can never look like evidence of absence."""
+    def __init__(self, rec, deadline):
+        self.rec, self.deadline, self.cache = rec, deadline, {}
+        self.capped, self.failed, self.truncated = set(), set(), set()
+
+    def uncertain(self, field):
+        return field in self.capped or field in self.failed or field in self.truncated
 
     def values(self, field):
-        if field not in self.cache:
-            try:
-                got = FIELDS[field][2](self.rec)
-            except Exception:
-                got = None
-            self.cache[field] = None if not got else list(dict.fromkeys(got))[:MAX_VALUES_PER_FIELD]
+        if field in self.cache:
+            return self.cache[field]
+        if time.monotonic() > self.deadline:
+            raise _TimeUp()
+        typ, vals, seen = FIELDS[field][0], [], set()
+        try:
+            for item in (FIELDS[field][2](self.rec) or ()):
+                if not (isinstance(item, tuple) and len(item) == 2):
+                    continue
+                v, src = item
+                if typ == "str":
+                    if not isinstance(v, str) or not v.strip():
+                        continue
+                    if len(v) > MAX_STRING_VALUE:
+                        v = v[:MAX_STRING_VALUE]
+                        self.truncated.add(field)                 # only the first MAX_STRING_VALUE characters are compared
+                elif typ == "bool":
+                    if not isinstance(v, bool):
+                        continue
+                elif isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    continue
+                key = (v, str(src)[:80])
+                if key in seen:
+                    continue
+                if len(vals) >= MAX_VALUES_PER_FIELD:
+                    self.capped.add(field)
+                    break
+                seen.add(key)
+                vals.append(key)
+        except _TimeUp:
+            raise
+        except Exception:
+            self.failed.add(field)
+            vals = []
+        self.cache[field] = vals or None
         return self.cache[field]
 
 
 def _norm(v):
-    return v.casefold() if isinstance(v, str) else v
+    return v.casefold().strip() if isinstance(v, str) else v
 
 
 def _cmp(a, op, b):
@@ -465,52 +529,74 @@ def _ev(field, cond, expected, got):
     return {"field": field, "condition": cond, "expected": expected, "matched_value": got[0], "source": got[1]}
 
 
-def _eval(node, r):
-    """-> (bool, [evidence]). Evidence is collected only from positive, satisfied conditions."""
-    k = node[0]
-    if k == "and":
-        out = []
-        for n in node[1]:
-            ok, e = _eval(n, r)
-            if not ok:
-                return False, []
-            out += e
-        return True, out
-    if k == "or":
-        for n in node[1]:
-            ok, e = _eval(n, r)
-            if ok:
-                return True, e
-        return False, []
-    if k == "not":
-        ok, _e = _eval(node[1], r)
-        return (not ok), ([] if ok else [{"field": None, "condition": "NOT " + render(node[1]), "expected": None, "matched_value": None,
-                                          "source": "negated condition (absence of a match)"}])
-    vals = r.values(node[1])
+def _in_text(vals, neg):
+    shown = ", ".join(_lit(v) for v in vals[:5]) + (", ..." if len(vals) > 5 else "")
+    return "%sIN (%s)" % ("NOT " if neg else "", shown)
+
+
+def _leaf(node, r):
+    """-> (True | False | None, evidence). None = cannot be decided because the field is uncertain."""
+    k, field = node[0], node[1]
+    vals, unc = r.values(field), r.uncertain(field)
     if k == "exists":
-        if node[2]:                                          # NOT EXISTS
-            return (vals is None), ([{"field": node[1], "condition": "NOT EXISTS", "expected": None, "matched_value": None, "source": "field absent"}]
-                                    if vals is None else [])
-        return (vals is not None), ([_ev(node[1], "EXISTS", None, vals[0])] if vals is not None else [])
+        if vals is not None:                                   # a value was seen: definitive
+            return (False, []) if node[2] else (True, [_ev(field, "EXISTS", None, vals[0])])
+        if unc:
+            return None, []
+        return (True, [{"field": field, "condition": "NOT EXISTS", "expected": None, "matched_value": None, "source": "field absent"}]) if node[2] else (False, [])
     if vals is None:
-        return False, []
+        return (None if unc else False), []                    # missing: false (or unknown if the field could not be read fully)
     if k == "cmp":
         op = node[2]
-        if op == "!=":
-            ok = not any(_cmp(v, "=", node[3]) for v, _s in vals)
-            return ok, ([_ev(node[1], "!= " + _lit(node[3]), node[3], vals[0])] if ok else [])
-        hit = next((g for g in vals if _cmp(g[0], op, node[3])), None)
-        return (hit is not None), ([_ev(node[1], "%s %s" % (op, _lit(node[3])), node[3], hit)] if hit else [])
-    if k == "contains":
+        neg = op == "!="
+        hit = next((g for g in vals if _cmp(g[0], "=" if neg else op, node[3])), None)
+        cond, exp = ("!= " if neg else op + " ") + _lit(node[3]), node[3]
+    elif k == "contains":
+        neg = node[3]
         hit = next((g for g in vals if _norm(node[2]) in _norm(str(g[0]))), None)
-        if node[3]:
-            return (hit is None, [_ev(node[1], "NOT CONTAINS " + _lit(node[2]), node[2], vals[0])] if hit is None else [])
-        return (hit is not None, [_ev(node[1], "CONTAINS " + _lit(node[2]), node[2], hit)] if hit else [])
-    wanted = {_norm(v) for v in node[2]}                    # IN / NOT IN
-    hit = next((g for g in vals if _norm(g[0]) in wanted), None)
-    if node[3]:
-        return (hit is None, [_ev(node[1], "NOT IN (...)", None, vals[0])] if hit is None else [])
-    return (hit is not None, [_ev(node[1], "IN (%d values)" % len(node[2]), None, hit)] if hit else [])
+        cond, exp = ("NOT " if neg else "") + "CONTAINS " + _lit(node[2]), node[2]
+    else:                                                      # in
+        neg = node[3]
+        wanted = {_norm(v) for v in node[2]}
+        hit = next((g for g in vals if _norm(g[0]) in wanted), None)
+        cond, exp = _in_text(node[2], neg), None
+    if hit is not None:                                        # a seen value decides it, even on an uncertain field
+        return (False, []) if neg else (True, [_ev(field, cond, exp, hit)])
+    if unc:
+        return None, []                                        # nothing seen, but unseen values might match
+    return (True, [_ev(field, cond, exp, vals[0])]) if neg else (False, [])
+
+
+def _eval(node, r):
+    """Three-valued (Kleene) evaluation -> (True | False | None, evidence). Only True results carry evidence. None propagates through
+    NOT, and a record matches only when the whole query is True."""
+    k = node[0]
+    if k == "and":
+        out, unknown = [], False
+        for n in node[1]:
+            st, e = _eval(n, r)
+            if st is False:
+                return False, []
+            if st is None:
+                unknown = True
+            else:
+                out += e
+        return (None, []) if unknown else (True, out)
+    if k == "or":
+        unknown = False
+        for n in node[1]:
+            st, e = _eval(n, r)
+            if st is True:
+                return True, e
+            unknown = unknown or st is None
+        return (None, []) if unknown else (False, [])
+    if k == "not":
+        st, _e = _eval(node[1], r)
+        if st is None:
+            return None, []
+        return (False, []) if st else (True, [{"field": None, "condition": "NOT " + render(node[1]), "expected": None, "matched_value": None,
+                                              "source": "negated condition (absence of a match)"}])
+    return _leaf(node, r)
 
 
 def _ref_email(rec):
@@ -533,28 +619,88 @@ def _ref_memory(row):
             "score": None, "level": None}
 
 
-def load_memory(conns):
-    """Read-only, fixed parameterised SELECT; never built from query text. Failures on one connection are skipped."""
-    rows = []
-    for n, conn in enumerate(conns or []):
+def load_memory(conns, deadline=None):
+    """Read-only. ONE fixed parameterised SELECT per connection, newest rows first, LIMIT bound as a parameter; query text is never
+    part of the SQL. The connections are owned by the CALLER (who closes them) and must be dedicated to this call: `PRAGMA query_only`
+    is set on each and a progress handler (removed again in `finally`) aborts a statement that outlives `deadline`. Rows are fetched in
+    bounded batches with a deadline check between batches; cursors are always closed. A locked / missing / unreadable database is
+    counted as failed; running out of time is reported separately and keeps the rows already read.
+    -> (rows, connections_queried, connections_failed, any_connection_hit_the_row_cap, timed_out)"""
+    rows, queried, failed, capped, timed_out = [], 0, 0, False, False
+    keys = ("id", "indicator", "indicator_type", "reputation", "category", "first_seen", "last_seen", "observations", "source")
+    for n, conn in enumerate((conns if isinstance(conns, (list, tuple)) else [])[:MAX_MEMORY_CONNECTIONS]):
+        if deadline is not None and time.monotonic() > deadline:
+            timed_out = True
+            break
+        queried += 1
+        cur, handler_set, expired = None, False, {"hit": False}
+
+        def _abort():
+            if deadline is not None and time.monotonic() > deadline:
+                expired["hit"] = True
+                return 1                                   # non-zero aborts the running statement
+            return 0
         try:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+            except Exception:
+                pass
+            try:
+                conn.set_progress_handler(_abort, 1000)
+                handler_set = True
+            except Exception:
+                pass
             cur = conn.cursor()
             cur.execute("SELECT id, indicator, indicator_type, reputation, category, first_seen, last_seen, observations, source "
-                        "FROM threat_intel ORDER BY id LIMIT ?", (MAX_MEMORY_ROWS,))
-            keys = ("id", "indicator", "indicator_type", "reputation", "category", "first_seen", "last_seen", "observations", "source")
-            rows += [dict(zip(keys, r), _db="db%d" % n) for r in cur.fetchall()]
+                        "FROM threat_intel ORDER BY id DESC LIMIT ?", (MAX_MEMORY_ROWS,))
+            got = 0
+            while got < MAX_MEMORY_ROWS:
+                if deadline is not None and time.monotonic() > deadline:
+                    expired["hit"] = True
+                    break
+                batch = cur.fetchmany(min(MEMORY_FETCH_BATCH, MAX_MEMORY_ROWS - got))
+                if not batch:
+                    break
+                got += len(batch)
+                rows += [dict(zip(keys, r), _db="db%d" % n) for r in batch]
+            capped = capped or got >= MAX_MEMORY_ROWS
         except Exception:
-            continue
-    return rows
+            if expired["hit"]:
+                pass                                       # the statement was interrupted by our own deadline: a timeout, not a bad database
+            else:
+                failed += 1
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            if handler_set:
+                try:
+                    conn.set_progress_handler(None, 0)
+                except Exception:
+                    pass
+        if expired["hit"]:
+            timed_out = True
+            break
+    return rows, queried, failed, capped, timed_out
 
 
 def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SECONDS):
-    """Never raises. -> {"ok", "error", "query", "normalized", "dataset", "results", "examined", "matched", "truncated", "timed_out", ...}.
-    cases: iterable of analysed-email result dicts (not mutated). conns: sqlite3 connections (memory dataset only).
-    campaign_map: {scan_id: campaign_id} from the Unified Campaign Timeline (optional)."""
+    """Never raises. -> dict: ok, error, query, normalized, dataset, results, examined, matched, truncated (result list cut),
+    timed_out, records_capped (input cut at MAX_RECORDS / MAX_MEMORY_ROWS), records_with_capped_values, records_with_extraction_errors,
+    records_with_truncated_values, records_undecided (never reported as matches), notices, memory_sources, limits.
+    cases: analysed-email result dicts (never mutated; extra fields are set on copies). conns: dedicated sqlite3 connections the
+    CALLER closes (memory dataset only). campaign_map: {scan_id: campaign_id} from the Unified Campaign Timeline (optional)."""
+    try:
+        budget = min(max(float(max_seconds), 0.05), MAX_EXEC_SECONDS)
+    except Exception:
+        budget = MAX_EXEC_SECONDS
     base = {"ok": False, "error": None, "query": str(text)[:MAX_QUERY_CHARS] if isinstance(text, str) else "", "normalized": None, "dataset": None,
             "results": [], "examined": 0, "matched": 0, "truncated": False, "timed_out": False, "records_capped": False,
-            "limits": {"results": MAX_RESULTS, "records": MAX_RECORDS, "memory_rows": MAX_MEMORY_ROWS, "seconds": max_seconds}}
+            "records_with_capped_values": 0, "records_with_extraction_errors": 0, "records_with_truncated_values": 0, "records_undecided": 0,
+            "notices": [], "memory_sources": None,
+            "limits": {"results": MAX_RESULTS, "records": MAX_RECORDS, "memory_rows": MAX_MEMORY_ROWS, "seconds": budget}}
     try:
         ast, ds, norm = parse(text)
     except THQLError as e:
@@ -562,24 +708,49 @@ def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SE
     except Exception:
         return dict(base, error="The query could not be processed.")
     base.update(normalized=norm, dataset=ds)
+    deadline = time.monotonic() + budget
     try:
+        cm = campaign_map if isinstance(campaign_map, dict) else {}
         if ds == "emails":
             seq = cases[:MAX_RECORDS + 1] if isinstance(cases, (list, tuple)) else []
-            recs = [dict(c, _thql_campaign=(campaign_map or {}).get(c.get("scan_id"))) for c in seq[:MAX_RECORDS] if isinstance(c, dict) and "error" not in c]
             base["records_capped"] = len(seq) > MAX_RECORDS
+            recs = []
+            for c in seq[:MAX_RECORDS]:
+                if isinstance(c, dict) and "error" not in c:
+                    sid = c.get("scan_id")
+                    cid = cm.get(sid) if isinstance(sid, str) else None
+                    recs.append(dict(c, _thql_campaign=cid if isinstance(cid, str) else None))      # copy: the original is never touched
             ref = _ref_email
         else:
-            recs = load_memory(conns)
+            recs, queried, failed, capped, mem_timeout = load_memory(conns, deadline)
+            base["memory_sources"] = {"queried": queried, "failed": failed, "timed_out": mem_timeout}
+            base["records_capped"] = capped
+            if mem_timeout:
+                base["timed_out"] = True
+                base["notices"].append("The time limit was reached while loading threat memory; only the rows read so far were searched (partial results).")
+            if queried == 0:
+                base["notices"].append("No threat-memory connection was available, so nothing was searched.")
+            elif failed:
+                base["notices"].append("%d of %d threat-memory database(s) could not be read; results may be incomplete." % (failed, queried))
             ref = _ref_memory
         recs.sort(key=lambda r: (str(r.get("scan_id") or r.get("_evidence_hash") or r.get("id") or ""), str(r.get("name") or r.get("indicator") or "")))
-        t0 = time.monotonic()
         for rec in recs:
-            if time.monotonic() - t0 > max_seconds:
+            if time.monotonic() > deadline:
+                base["timed_out"] = True
+                break
+            r = _Rec(rec, deadline)
+            try:
+                state, ev = _eval(ast, r)
+            except _TimeUp:
                 base["timed_out"] = True
                 break
             base["examined"] += 1
-            ok, ev = _eval(ast, _Rec(rec))
-            if ok:
+            base["records_with_capped_values"] += 1 if r.capped else 0
+            base["records_with_extraction_errors"] += 1 if r.failed else 0
+            base["records_with_truncated_values"] += 1 if r.truncated else 0
+            if state is None:
+                base["records_undecided"] += 1             # not a match: the answer depends on data that was capped, truncated or unreadable
+            elif state:
                 base["matched"] += 1
                 if len(base["results"]) < MAX_RESULTS:
                     base["results"].append(dict(ref(rec), evidence=ev[:MAX_EVIDENCE_PER_RESULT]))
@@ -591,16 +762,28 @@ def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SE
         return dict(base, error="Execution failed safely; no data was changed.")
 
 
+def _md(x, n=160):
+    """Make untrusted text inert in Markdown: one line, no markup characters."""
+    t = " ".join(str(x if x is not None else "").split())[:n]
+    for ch in "\\`*_[]<>#|~!":
+        t = t.replace(ch, "\\" + ch)
+    return t
+
+
 def to_markdown(res):
     """Report-ready text: the query, bounds and every hit with its evidence references. Matching evidence, not conclusions."""
     if not isinstance(res, dict) or not res.get("ok"):
         return "### THQL query\n\nNo successful query run.\n"
-    lines = ["### THQL query (Phase 8.8)", "", "Query: `%s`" % str(res["query"]).replace("`", "'"), "Normalised: `%s`" % str(res["normalized"]).replace("`", "'"),
-             "Dataset: %s \u00b7 examined %d \u00b7 matched %d%s%s" % (res["dataset"], res["examined"], res["matched"],
-                                                                   " \u00b7 RESULT LIST TRUNCATED" if res["truncated"] else "", " \u00b7 TIME LIMIT REACHED" if res["timed_out"] else ""),
-             "", "_Matching evidence only. A match is not proof of malicious intent, common ownership or attribution._", ""]
+    lines = ["### THQL query (Phase 8.8)", "", "Query: %s" % _md(res["query"], MAX_QUERY_CHARS), "Normalised: %s" % _md(res["normalized"], MAX_QUERY_CHARS),
+             "Dataset: %s \u00b7 examined %d \u00b7 matched %d%s%s%s" % (
+                 _md(res["dataset"]), res["examined"], res["matched"], " \u00b7 RESULT LIST TRUNCATED" if res["truncated"] else "",
+                 " \u00b7 TIME LIMIT REACHED (partial)" if res["timed_out"] else "", " \u00b7 INPUT CAPPED (partial)" if res["records_capped"] else ""),
+             ]
+    for n in res.get("notices") or []:
+        lines.append("Notice: %s" % _md(n))
+    lines += ["", "_Matching evidence only. A match is not proof of malicious intent, common ownership or attribution._", ""]
     for r in res["results"]:
-        lines.append("- **%s** (%s)%s" % (str(r["label"]).replace("*", ""), r["record_id"], " \u00b7 campaign " + r["campaign_id"] if r.get("campaign_id") else ""))
+        lines.append("- **%s** (%s)%s" % (_md(r["label"]), _md(r["record_id"]), " \u00b7 campaign " + _md(r["campaign_id"]) if r.get("campaign_id") else ""))
         for e in r["evidence"]:
-            lines.append("  - %s %s \u2192 %s _(source: %s)_" % (e["field"] or "", e["condition"], str(e["matched_value"])[:80].replace("`", "'"), e["source"]))
+            lines.append("  - %s %s \u2192 %s _(source: %s)_" % (_md(e["field"]), _md(e["condition"]), _md(e["matched_value"], 80), _md(e["source"])))
     return "\n".join(lines) + "\n"

@@ -70,7 +70,8 @@ def render(st, key, cases, get_conns, campaign_map, table):
             "**Operators:** `=` `!=` `<` `<=` `>` `>=` (numbers), `CONTAINS`, `NOT CONTAINS`, `IN (...)`, `NOT IN (...)`, `EXISTS`, `NOT EXISTS`; "
             "combine with `AND`, `OR`, `NOT` and parentheses. Text is quoted and compared case-insensitively; booleans are `true` / `false`.\n\n"
             "**Precedence:** parentheses, then `NOT`, then `AND` / `OR`. `AND` and `OR` cannot be mixed at one level without parentheses.\n\n"
-            "**Missing data:** a condition on a missing field is false (use `NOT EXISTS` to find gaps). A query uses either email fields or `intel.*` fields, not both.\n\n"
+            "**Missing data:** a value is missing when absent or empty/whitespace-only; a condition on a missing field is false (use `NOT EXISTS` to find gaps), and `NOT ( ... )` negates a whole sub-expression, so it also matches records where the field is missing. "
+            "Empty text values are rejected. A query uses either email fields or `intel.*` fields, not both.\n\n"
             "**Limits:** %d characters, %d conditions, nesting %d, %d results, %.0f s." % (thql.MAX_QUERY_CHARS, thql.MAX_CONDITIONS, thql.MAX_DEPTH, thql.MAX_RESULTS, thql.MAX_EXEC_SECONDS))
         table(pd.DataFrame([{"Field": f, "Type": v[0], "Dataset": v[1], "Meaning": v[3]} for f, v in sorted(thql.FIELDS.items())]))
     if run:
@@ -78,11 +79,21 @@ def render(st, key, cases, get_conns, campaign_map, table):
             st.warning("Enter a query first.")
         elif parsed_ok:
             with st.spinner("Running query..."):
+                conns = []
                 try:
-                    conns = get_conns() if ds == "memory" else None
+                    try:
+                        conns = list(get_conns()) if ds == "memory" else []
+                    except Exception:
+                        conns = []
+                    res = thql.run(text, cases=cases, conns=conns, campaign_map=campaign_map)
                 except Exception:
-                    conns = []
-                res = thql.run(text, cases=cases, conns=conns, campaign_map=campaign_map)
+                    res = {"ok": False, "error": "The query could not be run."}
+                finally:
+                    for _c in conns:                      # connections are opened per run and always closed here
+                        try:
+                            _c.close()
+                        except Exception:
+                            pass
             st.session_state[rk] = dict(res, _sig=_sig(cases))
     res = st.session_state.get(rk)
     if not isinstance(res, dict):
@@ -92,13 +103,22 @@ def render(st, key, cases, get_conns, campaign_map, table):
         return
     if res.get("_sig") != _sig(cases):
         st.caption("These results are from an earlier run; the analysed emails have changed. Run the query again to refresh.")
-    st.markdown("**%d match(es)** \u00b7 examined %d %s \u00b7 dataset: %s" % (res["matched"], res["examined"], "records", res["dataset"]))
+    st.caption("Results for: `%s`" % res.get("normalized"))
+    st.markdown("**%d match(es)** \u00b7 examined %d record(s) \u00b7 dataset: %s" % (res["matched"], res["examined"], res["dataset"]))
+    for n in res.get("notices") or []:
+        st.warning(n)
+    if res.get("records_with_capped_values") or res.get("records_with_extraction_errors") or res.get("records_with_truncated_values"):
+        st.warning("Field data was incomplete: %d record(s) had too many values, %d had a text value longer than %d characters (only the start was compared) and %d had a field "
+                   "that could not be read. %d record(s) could not be decided and are NOT listed; absence is never inferred from incomplete data."
+                   % (res.get("records_with_capped_values", 0), res.get("records_with_truncated_values", 0), thql.MAX_STRING_VALUE,
+                      res.get("records_with_extraction_errors", 0), res.get("records_undecided", 0)))
     if res["truncated"]:
         st.warning("Only the first %d of %d matches are listed." % (len(res["results"]), res["matched"]))
     if res["timed_out"]:
         st.warning("The %.0f second time limit was reached; results are partial." % res["limits"]["seconds"])
     if res["records_capped"]:
-        st.warning("Only the first %d analysed emails were searched." % thql.MAX_RECORDS)
+        st.warning("The search was capped (%d analysed emails, or the newest %d threat-memory rows per database); older or additional records were not searched."
+                   % (thql.MAX_RECORDS, thql.MAX_MEMORY_ROWS))
     if not res["results"]:
         st.caption("No records matched. An empty result means no stored evidence satisfied the query, not that the activity did not happen.")
         return
