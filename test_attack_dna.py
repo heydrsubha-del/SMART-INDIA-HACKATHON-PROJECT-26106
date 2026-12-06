@@ -855,7 +855,7 @@ class ReportAndUIConsistency(unittest.TestCase):
         with open(os.path.join(base, "app.py"), encoding="utf-8") as f:
             src = f.read()
         start = src.index('"Attack DNA — Campaign Fingerprinting"')
-        end = src.index("SHA-256 Cryptographic Evidence Hash", start)
+        end = src.index("# Phase 8.8: THQL threat-hunting query panel", start)
         panel_src = src[start:end]
         self.assertIn('sel_res.get("campaign_fingerprint")', panel_src)
         self.assertIn('sel_res.get("campaign_matches")', panel_src)

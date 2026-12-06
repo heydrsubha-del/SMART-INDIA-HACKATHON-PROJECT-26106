@@ -453,7 +453,7 @@ class PipelineAndRendering(Base):
         with open(os.path.join(base, "app.py"), encoding="utf-8") as f:
             src = f.read()
         start = src.index("# Phase 4: session-scoped entity graph, precomputed by analyzer.py")
-        end = src.index("SHA-256 Cryptographic Evidence Hash", start)
+        end = src.index("# Phase 8.8: THQL threat-hunting query panel", start)
         panel = src[start:end]
         self.assertIn('sel_res.get("entity_graph")', panel)
         for banned in ("build_entity_graph(", "get_connection(", "find_matches(", "save_fingerprint("):
@@ -736,7 +736,7 @@ class FailureTransparency(Base):
         with open(os.path.join(base, "app.py"), encoding="utf-8") as f:
             src = f.read()
         start = src.index("# Phase 4: session-scoped entity graph, precomputed by analyzer.py")
-        panel = src[start:src.index("SHA-256 Cryptographic Evidence Hash", start)]
+        panel = src[start:src.index("# Phase 8.8: THQL threat-hunting query panel", start)]
         self.assertIn('"entity_graph" in sel_res', panel)
         self.assertIn("entity_graph.status_message(", panel)
         self.assertIn("st.error", panel)
