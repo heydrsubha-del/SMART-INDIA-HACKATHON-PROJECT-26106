@@ -660,9 +660,16 @@ def load_memory(conns, deadline=None):
                     break
                 batch = cur.fetchmany(min(MEMORY_FETCH_BATCH, MAX_MEMORY_ROWS - got))
                 if not batch:
+                    if deadline is not None and time.monotonic() > deadline:
+                        expired["hit"] = True
                     break
                 got += len(batch)
                 rows += [dict(zip(keys, r), _db="db%d" % n) for r in batch]
+                # fetchmany() itself can consume the remaining budget. Check after
+                # every batch as well as before it, including the final capped batch.
+                if deadline is not None and time.monotonic() > deadline:
+                    expired["hit"] = True
+                    break
             capped = capped or got >= MAX_MEMORY_ROWS
         except Exception:
             if expired["hit"]:
