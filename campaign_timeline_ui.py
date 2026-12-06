@@ -11,16 +11,35 @@ def _rows(events):
              "Basis": "inferred" if e.get("inferred_data") else "observed"} for e in events[:300]]
 
 
+def provenance_notes(camp):
+    """[(level, text)] disclosing truncated or conflicting retained-observation provenance of one campaign (pure; no Streamlit)."""
+    evs = [e for k in ("events", "uncertain_time_events", "undated_events") for e in camp.get(k, []) if e.get("event_type") == "related_retained_observation"]
+    out = []
+    tr = [e for e in evs if e.get("origin_records_truncated")]
+    if tr:
+        out.append(("warning", "Provenance truncated for %d retained observation(s): %d originating message(s) and %d relationship record(s) are counted but not listed."
+                    % (len(tr), sum(e.get("omitted_origin_count", 0) for e in tr), sum(e.get("omitted_record_count", 0) for e in tr))))
+    cf = [e for e in evs if e.get("conflicts")]
+    if cf:
+        out.append(("caption", "%d retained observation(s) have conflicting relationship records from the same message; none is treated as authoritative." % len(cf)))
+    return out
+
+
 def render(st, tl, key, table):
     """tl: build_timeline() result. table(df) draws a dataframe (injected so theming follows the dashboard)."""
     camps = tl.get("campaigns") if isinstance(tl, dict) else None
+    if isinstance(tl, dict):
+        if tl.get("omitted_messages"):
+            st.warning("%d valid unique message(s) exceeded the %d-message limit and were not correlated (lowest scan ids are kept)." % (tl["omitted_messages"], tl.get("limit", 0)))
+        if tl.get("intake_truncated"):
+            st.warning("More than %d records were supplied; the records beyond that point were not read." % tl.get("intake_limit", 0))
+        if tl.get("events_truncated"):
+            st.warning("The event limit was reached; some events are not listed.")
     if not camps:
         st.caption("No campaign could be supported by the evidence in this session (a campaign needs a direct thread link or two independent signal classes).")
         if isinstance(tl, dict) and tl.get("unassigned_scans"):
             st.caption("%d analysed message(s) are not linked to any campaign." % len(tl["unassigned_scans"]))
         return
-    if tl.get("truncated"):
-        st.warning("Processing limit reached (%d messages); remaining evidence was not correlated." % tl.get("limit", 0))
     ids = [c["campaign_id"] for c in camps]
     cid = st.selectbox("Campaign", ids, key=key + "_sel", format_func=lambda i: "%s (%d messages)" % (i, len(next(c for c in camps if c["campaign_id"] == i)["members"])))
     c = next((x for x in camps if x["campaign_id"] == cid), camps[0])
@@ -29,6 +48,8 @@ def render(st, tl, key, table):
     a.metric("Messages", s["messages"]); b.metric("Indicators", s["distinct_indicators"]); d.metric("Entities", s["related_entities"]); e.metric("Forensic findings", s["forensic_findings"])
     st.caption("First seen: %s \u00b7 Last seen: %s \u00b7 Basis: %s" % (s["first_seen"] or "unknown", s["last_seen"] or "unknown", s["first_last_basis"]))
     st.caption(s["statement"])
+    for _lvl, _txt in provenance_notes(c):
+        (st.warning if _lvl == "warning" else st.caption)(_txt)
     view = st.radio("Timeline view", ["Timeline", "Why grouped", "Uncertain / undated", "Limitations"], horizontal=True, key=key + "_view", label_visibility="collapsed")
     if view == "Timeline":
         table(pd.DataFrame(_rows(c["events"]))) if c["events"] else st.caption("No events with a reliable timestamp.")
