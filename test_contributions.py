@@ -9,7 +9,7 @@ import analyzer
 import community_intel as CI
 import contribution_client as CC
 import requests
-import review_tool as RT
+import review_community_submissions_cli as RT
 import shared_intel_client as SC
 
 

@@ -757,7 +757,7 @@ class EvidenceReportIntegrationTests(unittest.TestCase):
 
 
 class Phase86BzipXzTests(unittest.TestCase):
-    """Phase 8.6 BZIP2/XZ forensics. Written, NOT executed by the author; verification is independent."""
+    """Phase 8.6 BZIP2/XZ forensics: bounded in-memory decoding, nested inspection, corruption, limits and evidence integration."""
     LONG = b"plain text content\n" * 50
     RND = b"".join(hashlib.sha256(i.to_bytes(2, "big")).digest() for i in range(400))          # incompressible, deterministic
     HTML = b"<script>var d=atob('aGk=');var b=new Blob([d]);var u=URL.createObjectURL(b);var a=document.createElement('a');a.download='x';a.click();</script>"
