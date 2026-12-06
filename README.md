@@ -1087,3 +1087,119 @@ Open the analysed-email dossier and expand **Unified Campaign Timeline**. The pa
 ### Interpretation limits
 
 The timeline is only as complete as the messages and records available in the current session. Missing messages, unavailable timestamps, conflicting source records, and provenance caps can limit chronology or context. Similarity, sequence, or a shared relationship is an investigative lead—not proof that two messages were sent by the same person or group.
+
+---
+
+## Phase 8.8 — Threat Hunting Query Language (THQL)
+
+> **Search, not detection.** THQL lets an analyst query evidence Algorithmistic already holds using readable expressions. It never changes a threat score or verdict, never writes to any store, and a match is evidence that a condition held — not proof of malicious intent, common ownership or attribution.
+
+### Where it appears
+Analysed-email dossier → **Threat Hunting Query (THQL)** (section 11). It searches the current session's analysed emails, or threat memory (`threat_intel`, the store Retro-Hunt reads). Campaign ids come from the Unified Campaign Timeline when it has been built for the session.
+
+### Syntax
+```text
+query     := or_expr
+or_expr   := and_expr ("OR" and_expr)*
+and_expr  := not_expr ("AND" not_expr)*
+not_expr  := "NOT" not_expr | "(" query ")" | condition
+condition := FIELD ("=" | "!=" | "<" | "<=" | ">" | ">=") value
+           | FIELD ["NOT"] "CONTAINS" "text"
+           | FIELD ["NOT"] "IN" "(" value ("," value)* ")"
+           | FIELD "EXISTS" | FIELD "NOT EXISTS"
+value     := "text" | 'text' | number | true | false
+```
+**Precedence:** parentheses, then `NOT`, then `AND` / `OR`. `AND` and `OR` may not be mixed at the same level without parentheses (rejected as ambiguous), so there is no hidden precedence. Keywords are case-insensitive; text comparison is case-insensitive.
+
+**Missing data:** a condition on a field with no value is false (including `!=`, `NOT CONTAINS`, `NOT IN`); use `NOT EXISTS` to find missing fields; `NOT ( ... )` negates a whole sub-expression. Multi-valued fields match if any value matches (`!=`, `NOT CONTAINS`, `NOT IN` require the field to exist and no value to match). A query uses fields of one dataset only (`emails` or `intel.*`).
+
+### Field allowlist (unknown fields are rejected)
+| Field | Type | Dataset | Meaning |
+|---|---|---|---|
+| `attachment.count` | num | emails | Attachment count |
+| `attachment.extension` | str | emails | Attachment extensions, lower-case, no dot |
+| `attachment.name` | str | emails | Attachment file names |
+| `attachment.present` | bool | emails | Has at least one attachment |
+| `attachment.risky` | bool | emails | Any attachment flagged risky by extension |
+| `body.domain` | str | emails | Domains found in the body |
+| `campaign.id` | str | emails | Unified Campaign Timeline campaign id |
+| `campaign.strong_matches` | num | emails | Number of strong Attack DNA matches |
+| `domain.any` | str | emails | Any domain the message references |
+| `email.date` | str | emails | Date header text (sender-controlled) |
+| `email.hash` | str | emails | SHA-256 evidence hash |
+| `email.name` | str | emails | File / message name |
+| `email.scan_id` | str | emails | Scan identifier (SC-...) |
+| `entity.shared_count` | num | emails | Entities this message shares with other analysed messages |
+| `intel.category` | str | memory | Stored category |
+| `intel.first_seen` | str | memory | First seen |
+| `intel.indicator` | str | memory | Stored indicator |
+| `intel.last_seen` | str | memory | Last seen |
+| `intel.observations` | num | memory | Observation count |
+| `intel.reputation` | num | memory | Stored reputation |
+| `intel.source` | str | memory | Source of the stored indicator |
+| `intel.type` | str | memory | domain / ip / url |
+| `ip.any` | str | emails | Any IP the message references |
+| `ip.body` | str | emails | IPs written in the body |
+| `ip.relay` | str | emails | Relay-hop IPs |
+| `ip.resolved` | str | emails | IPs that referenced domains resolve to |
+| `ml.probability` | num | emails | ML phishing probability |
+| `recipient.address` | str | emails | To addresses |
+| `recipient.domain` | str | emails | To domains |
+| `reply_to.domain` | str | emails | Reply-To domain |
+| `sender.address` | str | emails | From address |
+| `sender.domain` | str | emails | From domain |
+| `sender.ip` | str | emails | Estimated origin IP |
+| `subject` | str | emails | Subject |
+| `threat.level` | str | emails | Verdict level (as shown in the dossier) |
+| `threat.score` | num | emails | Final score (as shown in the dossier) |
+| `url.domain` | str | emails | Hosts of links in the message |
+
+Fields are limited to what the existing result and threat-memory schemas actually contain. QR-code and HTML-smuggling findings are not exposed as fields yet (their result shapes are not stable enough to query reliably).
+
+### Examples
+```text
+sender.domain = "example.com"
+```
+
+```text
+subject contains "invoice" AND attachment.present = true
+```
+
+```text
+sender.ip IN ("192.0.2.10", "198.51.100.20")
+```
+
+```text
+attachment.extension IN ("html", "htm") AND attachment.risky = true
+```
+
+```text
+campaign.id EXISTS AND threat.score >= 70
+```
+
+```text
+sender.domain = "example.com" OR url.domain = "example.net"
+```
+
+```text
+reply_to.domain EXISTS AND NOT reply_to.domain = "example.com"
+```
+
+```text
+intel.type = "domain" AND intel.observations >= 3
+```
+
+### Execution architecture
+query text → tokenizer → recursive-descent parser → AST → field / operator / type validation → bounded in-memory execution → structured results with provenance (record id, matching field, condition, matched value, source field, Date header or `last_seen`, campaign id, shared-entity labels). Email artifacts reuse `retro_hunt._case_artifacts` so domain/IP fields mean exactly what Retro-Hunt means. Threat memory is read with one fixed, parameterised `SELECT ... LIMIT ?` over injected connections and then filtered in Python; query text is never placed in SQL.
+
+### Security safeguards
+No `eval`/`exec`, no regular expressions, no SQL built from input, allow-listed fields and operators, type checking, results sorted deterministically. Central limits in `thql.py`: 1000 characters, 200 tokens, nesting 8, 20 conditions, 50 IN items, 256-character strings, 500 emails, 5000 memory rows per connection, 200 results, 200 values per field, 2-second execution budget. Errors are returned as short messages; the panel is fail-soft and cannot break the dossier.
+
+### Reporting
+Results can be downloaded as Markdown containing the query, the normalised query, bounds and every hit with its evidence references (`thql.to_markdown`). The existing investigation-report builders are not modified.
+
+### Known limitations
+Session scope only (no global database); timestamps shown are sender-controlled Date headers or stored `last_seen`; the time budget is checked between records; results are capped and flagged when truncated; an empty result means no stored evidence matched, not that activity did not occur. No automated tests are included with this phase; independent verification is pending.
+
+### Implementation files
+`thql.py` (language and execution), `thql_ui.py` (panel), `app.py` (dossier integration).

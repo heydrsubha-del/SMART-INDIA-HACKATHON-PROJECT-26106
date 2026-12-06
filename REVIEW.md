@@ -305,3 +305,25 @@ This records the CI workflow result only. It does not imply live-network, Supaba
 - No Supabase migration, production setting, or scoring-weight change is part of this phase.
 
 **Disposition:** Phase 8.7 implementation is present on `main`, and GitHub Actions run #281 is green. Record this as CI-verified at the workflow level, while retaining the limits above. Do not describe the timeline as proof of a single attacker or campaign.
+
+---
+
+## Phase 8.8 — Threat Hunting Query Language (THQL)
+
+**Implementation status:** implemented in the working tree; **not verified**. No tests, compilation checks, security scans or benchmarks were run by the implementer, and no automated tests were added in this phase. Independent verification is pending.
+
+**Scope:**
+- `thql.py`: tokenizer, recursive-descent parser, AST, field/operator/type validation, bounded in-memory executor, provenance-carrying results, Markdown export. Allow-listed fields only; AND/OR mixing at one level is rejected as ambiguous; no `eval`/`exec`, no regex, no SQL built from query text (one fixed parameterised `SELECT ... LIMIT ?` over injected read-only connections).
+- `thql_ui.py` and `app.py`: panel (section 11) with editor, run/clear, templates, syntax guide, live validation, result table, evidence details and Markdown download. Wrapped in try/except.
+- Reuses `retro_hunt._case_artifacts` for domain/IP semantics, the Retro-Hunt `threat_intel` store, Unified Campaign Timeline ids (when cached) and Entity Graph shared-entity counts. No scoring, verdict, Retro-Hunt, timeline or entity-graph logic was changed.
+
+**Points for independent verification:**
+- Parser rejection of malformed, ambiguous, over-long, over-nested and over-complex queries; operator/type validation; missing-field and multi-valued semantics as documented.
+- Limits (characters, tokens, depth, conditions, results, records, memory rows, time budget) and truncation/timeout flags.
+- Absence of SQL injection paths and of mutation of input cases (`_thql_art` / `_thql_campaign` are set on copies only).
+- Fixed widget keys (`thql_panel_*`): confirm the panel is rendered once per run and does not interfere with other panels or Streamlit reruns.
+- Memory-dataset connection handling (connections follow the existing Retro-Hunt pattern).
+
+**Limitations:** session-scoped; QR/HTML-smuggling findings not queryable; sender-controlled Date headers; time limit checked per record; matches are leads, not attribution.
+
+**Disposition:** Do not record Phase 8.8 as tested or complete until independent verification has been performed.

@@ -301,6 +301,7 @@ import entity_graph                        # Phase 4: edge_title() for the entit
 import operator_detection_ui                # Phase 7: common operator panel (display-only)
 import thread_reconstruction, thread_ui      # Phase 8: email thread reconstruction (local, deterministic, display-only)
 import campaign_timeline, campaign_timeline_ui      # Phase 8.7: unified campaign timeline (local, deterministic, display-only)
+import thql, thql_ui      # Phase 8.8: Threat Hunting Query Language (local, read-only search; never changes a score)
 from classifier import (
     load_or_train,
     maybe_retrain_from_feedback,
@@ -15196,6 +15197,27 @@ if active_panel == "Forensic Report":
                 campaign_timeline_ui.render(st, _ctl, key="ctl_" + str(sel_hash)[:16], table=lambda _df: _render_polished_table(tone="#34d399", df=_df))
             except Exception:
                 st.caption("The campaign timeline panel could not be displayed for this message.")
+
+            # Phase 8.8: THQL threat-hunting query panel (read-only search over this session's evidence and threat memory).
+            try:
+                _num_head(11, "Threat Hunting Query (THQL)", "#f59e0b",
+                          "Readable, bounded evidence search \u00b7 matches are leads, not conclusions \u00b7 never changes the score")
+                _th_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r]
+                _th_tl = st.session_state.get("campaign_timeline_cache")
+                _th_map = thql_ui.campaign_map_from_timeline(_th_tl[1]) if isinstance(_th_tl, tuple) and len(_th_tl) == 2 else {}
+
+                def _th_conns():
+                    _out = []
+                    for _sh in ((False, True) if MULTIUSER else (False,)):
+                        try:
+                            _out.append(get_connection(shared=_sh))
+                        except Exception:
+                            pass
+                    return _out
+
+                thql_ui.render(st, "thql_panel", _th_cases, _th_conns, _th_map, table=lambda _df: _render_polished_table(tone="#f59e0b", df=_df))
+            except Exception:
+                st.caption("The THQL panel could not be displayed for this message.")
 
             st.caption(f"SHA-256 Cryptographic Evidence Hash: `{sel_hash}`")
 
