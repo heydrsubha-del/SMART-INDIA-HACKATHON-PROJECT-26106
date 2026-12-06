@@ -182,3 +182,88 @@ def test_offline_no_network_imports():
     src = open(ct.__file__, encoding="utf-8").read()
     for bad in ("requests", "urllib", "socket", "sqlite3", "subprocess", "httpx"):
         assert "import " + bad not in src
+
+
+# ---- Phase 8.7 corrections: regression tests (written, not executed by the author) ----
+def test_malformed_shared_entities_do_not_crash_and_keep_rules():
+    bad = [None, 5, "x", [], {}, {"entity": None, "scans": None}, {"entity": {"type": "domain"}, "scans": None},
+           {"entity": {"type": "domain", "label": "a.example"}, "scans": [None, 5, {"scan_id": 5}, {"scan_id": "bad"}, {"scan_id": sid(2), "evidence": 7}]},
+           {"entity": 3, "scans": [{"scan_id": sid(2)}]}]
+    c1 = case(1, shared=bad, matches=[dict(strong(2), qualifying_families=5)])
+    r = ct.build_timeline([c1, case(2)], now=NOW)
+    assert r["status"] == "ok"
+    # one valid entity-graph (infrastructure) record + strong Attack DNA = two independent classes -> still grouped
+    assert len(r["campaigns"]) == 1
+    # only malformed records and no other signal: no artificial relationship
+    assert ct.build_timeline([case(1, shared=bad), case(2)], now=NOW)["status"] == "ok"
+    only_valid_entity = [{"entity": {"type": "domain", "label": "a.example"}, "scans": [{"scan_id": sid(2)}]}]
+    assert ct.build_timeline([case(1, shared=only_valid_entity), case(2)], now=NOW)["campaigns"] == []
+
+
+def test_malformed_entity_graph_container_types():
+    c = case(1)
+    c["entity_graph"] = {"edges": [None, {"src": 1, "dst": []}], "shared_entities": "nope"}
+    assert ct.build_timeline([c, case(2)], now=NOW)["status"] == "ok"
+    c["entity_graph"] = "not a dict"
+    assert ct.build_timeline([c, case(2)], now=NOW)["status"] == "ok"
+
+
+def _fp(cs, th=None):
+    return ct.input_fingerprint(cs, th, now=NOW)
+
+
+def test_fingerprint_deterministic_bounded_and_order_independent():
+    cs = [case(1, domains=["a.example"]), case(2)]
+    f = _fp(cs)
+    assert f == _fp(copy.deepcopy(cs)) == _fp(list(reversed(cs))) and len(f) == 64
+    big = [case(i) for i in range(1, ct.MAX_CASES + 200)]
+    assert len(_fp(big)) == 64
+    assert _fp(None) is not None or _fp(None) is None      # never raises
+
+
+def test_fingerprint_changes_with_each_timeline_input():
+    th = thread_of(sid(1), sid(2))
+    base = [case(1, domains=["a.example"]), case(2)]
+    f0 = _fp(base, th)
+
+    def changed(mut, thread=th):
+        cs = copy.deepcopy(base)
+        mut(cs)
+        return _fp(cs, thread) != f0
+
+    assert changed(lambda cs: cs[0]["evidence_register"][0].update(observation="DMARC pass"))
+    assert changed(lambda cs: cs[0]["evidence_register"][0].update(metadata={"host": "z.example"}))
+    assert changed(lambda cs: cs[0]["scan_findings"][0].update(severity="low"))
+    assert changed(lambda cs: cs[0]["iocs"]["domains"].append("b.example"))
+    assert changed(lambda cs: cs[0]["campaign_matches"]["matches"].append(strong(2)))
+    assert changed(lambda cs: cs[0]["entity_graph"]["shared_entities"].append(
+        {"entity": {"type": "domain", "label": "a.example"}, "scans": [{"scan_id": sid(2)}]}))
+    assert changed(lambda cs: cs[0].update(campaign_intel={"relationships": [{"classification": "weak", "observation_ref": sid(9)}]}))
+    assert changed(lambda cs: cs[0]["parsed"].update(date="Tue, 02 Jun 2026 10:00:00 +0000"))
+    assert changed(lambda cs: None, thread=thread_of(sid(1)))       # thread relationships
+    assert changed(lambda cs: cs.pop())                              # message set
+
+
+def test_distinct_indicators_counts_validated_indicators_with_provenance():
+    c1 = case(1, domains=["a.example"])
+    c1["evidence_register"].append({"id": "S4", "scan_id": sid(1), "type": "URL", "source": "ioc_extract", "origin": "direct_machine",
+                                    "observation": "mentions decoy.example only in prose", "status": "ok", "source_reference": "result.iocs.urls[0]",
+                                    "metadata": {"host": "c.example"}})
+    c2 = case(2, domains=["a.example", "b.example"], ips=["8.8.4.4", "10.0.0.1"])
+    r = ct.build_timeline([c1, c2], thread=thread_of(sid(1), sid(2)), now=NOW)
+    c = r["campaigns"][0]
+    assert c["summary"]["distinct_indicators"] == 4          # a, b, c.example + 8.8.4.4 (private IP and decoy prose excluded)
+    inds = {i["indicator"]: i for i in c["indicators"]}
+    assert set(inds) == {"domain:a.example", "domain:b.example", "domain:c.example", "ip:8.8.4.4"}
+    assert set(inds["domain:a.example"]["scans"]) == {sid(1), sid(2)}
+    assert inds["domain:c.example"]["scans"][sid(1)][0]["evidence_id"] == "S4"
+    assert inds["ip:8.8.4.4"]["scans"][sid(2)][0]["source_reference"] == "result.iocs.ips"
+    ev = [e for e in c["events"] if e["event_id"] and e["evidence_ids"] == ["%s:S4" % sid(1)]][0]
+    assert ev["related_indicators"] == ["domain:c.example"]
+
+
+def test_indicator_count_ignores_substring_in_descriptions():
+    c1 = case(1)
+    c1["evidence_register"][0]["observation"] = "talks about evil.example and 1.2.3.4"
+    r = ct.build_timeline([c1, case(2)], thread=thread_of(sid(1), sid(2)), now=NOW)
+    assert r["campaigns"][0]["summary"]["distinct_indicators"] == 0

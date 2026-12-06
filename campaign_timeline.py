@@ -160,27 +160,34 @@ def _scan_view(r, free, now):
             for i in f["evidence_ids"][:20]:
                 if isinstance(i, str) and f.get("severity") in ("critical", "high", "medium", "low", "info"):
                     sev.setdefault(i, f["severity"])
-    ind = set()
+    ind = {}      # indicator -> bounded provenance list (where it was validated from)
+
+    def add_ind(key, prov):
+        pv = ind.setdefault(key, [])
+        if prov not in pv and len(pv) < 5:
+            pv.append(prov)
+
     for d in _vals(iocs.get("domains"), ("domain", "value", "host")):
         h = _host(d)
         if h and h not in free:
-            ind.add("domain:" + h)
+            add_ind("domain:" + h, {"source_module": "ioc_extract", "source_reference": "result.iocs.domains"})
     for u in _vals(iocs.get("urls"), ("host", "domain")):
         h = _host(u)
         if h and h not in free:
-            ind.add("domain:" + h)
+            add_ind("domain:" + h, {"source_module": "ioc_extract", "source_reference": "result.iocs.urls"})
     for i in _vals(iocs.get("ips"), ("ip", "value")):
         a = _routable_ip(i)
         if a:
-            ind.add("ip:" + a)
+            add_ind("ip:" + a, {"source_module": "ioc_extract", "source_reference": "result.iocs.ips"})
     for e in reg:
         m = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+        ep = {"source_module": _txt(e.get("source"), 60), "evidence_id": e["id"], "source_reference": _txt(e.get("source_reference"), 80)}
         if isinstance(m.get("sha256"), str) and _SHA_RE.match(m["sha256"].lower()):
-            ind.add("sha256:" + m["sha256"].lower())
+            add_ind("sha256:" + m["sha256"].lower(), ep)
         for k in ("host", "domain"):
             h = _host(m.get(k)) if isinstance(m.get(k), str) else None
             if h and h not in free and e.get("type") in ("QR", "HTML", "AF", "URL"):
-                ind.add("domain:" + h)
+                add_ind("domain:" + h, ep)
     eg = r.get("entity_graph") if isinstance(r.get("entity_graph"), dict) else {}
     ents = {}
     for ed in (eg.get("edges") if isinstance(eg.get("edges"), list) else [])[:300]:
@@ -231,7 +238,7 @@ def _scan_events(v, now):
         obs = {"observation": _txt(e.get("observation")), "metadata": {k: (x if isinstance(x, (bool, int, float)) else _txt(x, 80))
                for k, x in list(m.items())[:8] if not isinstance(x, (dict, list))}}
         conf = _txt(e["confidence"], 10) if isinstance(e.get("confidence"), str) else (_unit(e.get("confidence")))
-        inds = {i for i in v["ind"] if i.split(":", 1)[1] in obs["observation"].lower()} if len(ev) < 400 else set()
+        inds = {i for i, pv in v["ind"].items() if any(x.get("evidence_id") == e["id"] for x in pv)}   # validated indicators only, by evidence id
         ev.append(_event(sid, etype, "%s: %s" % (typ, _txt(e.get("source"), 40)), e.get("observation"), dict(mts, type="inherited_email_reported_date"),
                          _txt(e.get("source"), 60), [e["id"]], ents if etype != "indicator_observed" else [], inds,
                          {"scan_id": sid, "source_module": _txt(e.get("source"), 60), "origin": origin, "evidence_id": e["id"],
@@ -296,14 +303,23 @@ def _links(views, thread):
         for m in v["matches"]:
             o = m.get("scan_id")
             if m.get("classification") == "strong" and isinstance(o, str):
-                add(sid, o, "attack_dna", "Attack DNA strong similarity (families: %s)" % ",".join(_txt(f, 30) for f in (m.get("qualifying_families") or [])[:6]))
-        for se in (v["eg"].get("shared_entities") if isinstance(v["eg"].get("shared_entities"), list) else [])[:50]:
-            ent = se.get("entity") if isinstance(se, dict) and isinstance(se.get("entity"), dict) else {}
+                fams = m.get("qualifying_families") if isinstance(m.get("qualifying_families"), list) else []
+                add(sid, o, "attack_dna", "Attack DNA strong similarity (families: %s)" % ",".join(_txt(f, 30) for f in fams[:6] if isinstance(f, str)))
+        eg = v["eg"] if isinstance(v.get("eg"), dict) else {}
+        for se in (eg.get("shared_entities") if isinstance(eg.get("shared_entities"), list) else [])[:50]:
+            if not isinstance(se, dict):
+                continue                                   # malformed record: skipped, never an artificial relationship
+            ent = se.get("entity") if isinstance(se.get("entity"), dict) else {}
+            scans = se.get("scans") if isinstance(se.get("scans"), list) else []
+            if not ent or not scans:
+                continue
             cls = "sender_identity" if ent.get("type") == "sender" else "infrastructure"
-            for sc in (se.get("scans") if isinstance(se.get("scans"), list) else [])[:25]:
-                if isinstance(sc, dict) and isinstance(sc.get("scan_id"), str):
-                    add(sid, sc["scan_id"], cls, "shared entity-graph %s %s" % (_txt(ent.get("type"), 12), _txt(ent.get("label"), 60)),
-                        [x for x in (sc.get("evidence") or [])[:5] if isinstance(x, str)])
+            for sc in scans[:25]:
+                if not isinstance(sc, dict) or not isinstance(sc.get("scan_id"), str) or not _SCAN_RE.match(sc["scan_id"]):
+                    continue
+                evs = sc.get("evidence") if isinstance(sc.get("evidence"), list) else []
+                add(sid, sc["scan_id"], cls, "shared entity-graph %s %s" % (_txt(ent.get("type"), 12), _txt(ent.get("label"), 60)),
+                    [_txt(x, 80) for x in evs[:5] if isinstance(x, str)])
     for c in (thread.get("conversations") if isinstance(thread, dict) and isinstance(thread.get("conversations"), list) else [])[:500]:
         if not isinstance(c, dict) or not isinstance(c.get("messages"), dict):
             continue
@@ -326,11 +342,11 @@ def _find(p, x):
     return x
 
 
-def _summary(members, events, links, unresolved, gaps, now_note):
+def _summary(members, events, links, unresolved, gaps, views):
     dated = sorted(e["timestamp"] for e in events if e["timestamp_quality"] == "ok" and e["event_type"] == "message_observed")
     first, last = (dated[0], dated[-1]) if dated else (None, None)
     dur = int((datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds()) if first and last else None
-    inds = {i for e in events for i in e["related_indicators"]}
+    inds = {i for s in members for i in views[s]["ind"]}      # every validated indicator of the member messages
     ents = {x["id"] for e in events for x in e["related_entities"]}
     cats = {}
     for l in links:
@@ -342,6 +358,49 @@ def _summary(members, events, links, unresolved, gaps, now_note):
             "source_modules": sorted({e["source_module"] for e in events}), "link_categories": cats,
             "unresolved_associations": len(unresolved), "evidence_gaps": gaps,
             "statement": "Grouping reflects shared evidence only; it does not establish that the campaign is malicious or attributed."}
+
+
+def _indicator_list(mem, views):
+    out = {}
+    for s in mem:
+        for i, pv in views[s]["ind"].items():
+            o = out.setdefault(i, {"indicator": i, "type": i.split(":", 1)[0], "value": i.split(":", 1)[1], "scans": {}})
+            if len(o["scans"]) < 25:
+                o["scans"][s] = list(pv)
+    return [out[k] for k in sorted(out)[:300]]
+
+
+def input_fingerprint(cases, thread=None, now=None):
+    """Deterministic, bounded SHA-256 over everything build_timeline() reads: validated per-message views (evidence register,
+    findings severity, IOCs/indicators, entity graph, Attack DNA matches, campaign_intel relationships, Date header) in scan-id
+    order, plus thread conversation membership. Returns None when it cannot be computed (callers must not cache then)."""
+    import json
+    try:
+        now = now or datetime.now(timezone.utc)
+        free = _freemail()
+        seen, views = set(), []
+        for r in (list(cases)[:MAX_CASES * 2] if isinstance(cases, (list, tuple)) else []):
+            v = _scan_view(r, free, now)
+            if v and v["sid"] not in seen and len(views) < MAX_CASES:
+                seen.add(v["sid"])
+                views.append(v)
+        h = hashlib.sha256(b"ctl-fp-v1")
+        for v in sorted(views, key=lambda x: x["sid"]):
+            eg = v["eg"]
+            c = {k: v[k] for k in ("sid", "name", "reg", "sev", "ind", "ents", "matches", "rels")}
+            c["date"] = [v["msg_ts"]["original"], v["msg_ts"]["quality"]]
+            c["shared"] = eg.get("shared_entities") if isinstance(eg.get("shared_entities"), list) else []
+            c["shared"] = c["shared"][:50]
+            h.update(json.dumps(c, sort_keys=True, default=str).encode("utf-8", "replace"))
+        convs = []
+        for c in (thread.get("conversations") if isinstance(thread, dict) and isinstance(thread.get("conversations"), list) else [])[:500]:
+            if isinstance(c, dict) and isinstance(c.get("messages"), dict):
+                convs.append([_txt(c.get("id"), 20), sorted({m.get("scan_id") for m in c["messages"].values()
+                                                             if isinstance(m, dict) and isinstance(m.get("scan_id"), str)})])
+        h.update(json.dumps(sorted(convs, key=lambda x: x[0]), default=str).encode("utf-8", "replace"))
+        return h.hexdigest()
+    except Exception:
+        return None
 
 
 def build_timeline(cases, thread=None, now=None):
@@ -430,7 +489,8 @@ def _build(cases, thread, now):
             lim.append("%d event(s) beyond the per-message limit of %d were not listed." % (cut, MAX_EVENTS_PER_SCAN))
         base["campaigns"].append({"campaign_id": cid, "members": mem, "events": dated, "uncertain_time_events": uncertain,
                                   "undated_events": undated, "correlations": links, "unresolved_associations": unres,
-                                  "summary": _summary(mem, events, links, unres, gaps, None),
+                                  "summary": _summary(mem, events, links, unres, gaps, views),
+                                  "indicators": _indicator_list(mem, views),
                                   "limitations": lim})
     base["duplicate_events_dropped"] = dup
     base["campaigns"].sort(key=lambda c: (c["summary"]["first_seen"] or "~", c["campaign_id"]))

@@ -15185,13 +15185,14 @@ if active_panel == "Forensic Report":
                 _num_head(10, "Unified Campaign Timeline", "#34d399",
                           "Evidence-linked chronology \u00b7 grouping is not attribution and never changes the score")
                 _ct_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r]
-                _ct_sig = (thread_reconstruction.input_fingerprint(_ct_cases), len(_ct_cases))
+                _ct_sig = campaign_timeline.input_fingerprint(_ct_cases, st.session_state.get("thread_reconstruction"))   # covers every timeline input; None = do not cache
                 _ct_cached = st.session_state.get("campaign_timeline_cache")
-                if isinstance(_ct_cached, tuple) and _ct_cached[0] == _ct_sig:
+                if _ct_sig is not None and isinstance(_ct_cached, tuple) and _ct_cached[0] == _ct_sig:
                     _ctl = _ct_cached[1]
                 else:
                     _ctl = campaign_timeline.build_timeline(_ct_cases, thread=st.session_state.get("thread_reconstruction"))
-                    st.session_state["campaign_timeline_cache"] = (_ct_sig, _ctl)
+                    if _ct_sig is not None:
+                        st.session_state["campaign_timeline_cache"] = (_ct_sig, _ctl)
                 campaign_timeline_ui.render(st, _ctl, key="ctl_" + str(sel_hash)[:16], table=lambda _df: _render_polished_table(tone="#34d399", df=_df))
             except Exception:
                 st.caption("The campaign timeline panel could not be displayed for this message.")
