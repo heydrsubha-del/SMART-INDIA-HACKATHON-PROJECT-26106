@@ -8,10 +8,20 @@ import pandas as pd
 import hunt_automation as ha
 import thql
 
-_RUN_LABEL = {"success": "Success", "timed_out": "Timed out", "incomplete": "Incomplete", "failed": "Failed"}
+_RUN_LABEL = {"success": "Success", "timed_out": "Timed out (incomplete)", "incomplete": "Incomplete", "failed": "Failed",
+              "abandoned": "Interrupted / abandoned", "skipped": "Skipped (no data)"}
 _FINDING_LABEL = {"baseline": "Baseline", "new": "NEW", "possibly_new": "Possibly new (earlier run incomplete)", "changed": "Changed",
-                  "unchanged": "Unchanged", "uncertain": "Not comparable", "gone": "No longer present",
-                  "unverified_absent": "Absent, unverified (incomplete data)"}
+                  "unchanged": "Unchanged", "uncertain": "Not comparable (no stable record id)",
+                  "gone": "No longer matched (confirmed: complete runs, same emails)",
+                  "unverified": "No longer matched - NOT confirmed (incomplete run or data not provably identical)",
+                  "unverified_absent": "No longer matched - NOT confirmed"}
+
+
+def _run_text(r):
+    """Zero matches is a successful complete run, shown as such; it is never confused with a failure."""
+    if r.get("status") == "success" and r.get("matched") == 0:
+        return "Success (no matches)"
+    return _RUN_LABEL.get(r.get("status"), str(r.get("status")))
 _FREQ_KEYS = list(ha.FREQUENCIES)
 
 
@@ -89,8 +99,8 @@ def _render(st, key, conn, cases, get_conns, campaign_map, table):
         if not notes:
             st.caption("No unread notifications.")
         for n in notes[:20]:
-            msg = thql._md(n["message"], 400)
-            (st.error if n["kind"] == "failed" else st.warning if n["kind"] in ("incomplete", "attention") else st.info)(msg)
+            msg = ha._md(n["message"], 400)
+            (st.error if n["kind"] in ("failed", "abandoned") else st.warning if n["kind"] in ("incomplete", "attention") else st.info)(msg)
             if st.button("Acknowledge", key="%s_ack_%s" % (key, n["note_id"])):
                 ha.acknowledge(conn, n["note_id"])
                 st.rerun()
@@ -100,7 +110,7 @@ def _render(st, key, conn, cases, get_conns, campaign_map, table):
 
     if hunts:
         table(pd.DataFrame([{"Hunt": h["name"], "State": "Enabled" if h["enabled"] else "Disabled", "Schedule": _freq_label(h["frequency"]),
-                             "Due": _state(h), "Last run": h["last_run_at"] or "-", "Last status": _RUN_LABEL.get(h["last_status"], "-"),
+                             "Due": _state(h), "Last run": h["last_run_at"] or "-", "Last status": "Running" if h["running"] else _RUN_LABEL.get(h["last_status"], "-"),
                              "Next due": h["next_due_at"] or "-", "Runs": h["run_count"]} for h in hunts]))
     else:
         st.caption("No saved hunts yet. Create one below; a hunt is disabled and manual until you choose otherwise.")
@@ -121,6 +131,8 @@ def _render(st, key, conn, cases, get_conns, campaign_map, table):
     if not h["frequency_valid"]:
         st.warning("The stored schedule is not recognised, so this hunt is treated as manual. Edit it to choose a schedule.")
     a, b, c = st.columns(3)
+    if h["running"]:
+        st.info("A run of this hunt is in progress (or its claim has not yet expired); another run cannot start until it finishes.")
     if a.button("Run now", key=key + "_run", type="primary", disabled=h["running"]):
         with st.spinner("Running hunt..."):
             r = ha.execute_hunt(conn, hid, cases, get_conns, campaign_map, trigger="manual")
@@ -130,7 +142,7 @@ def _render(st, key, conn, cases, get_conns, campaign_map, table):
             c1 = r["counts"]
             _flash(st, key, "warning" if r["status"] != "success" else "success",
                    "Hunt finished: %s. %s" % (_RUN_LABEL.get(r["status"], r["status"]),
-                                              "Baseline established." if r.get("baseline") else "%d new, %d changed." % (c1["new"], c1["changed"])))
+                                              "Baseline established." if r.get("baseline") else "%d new, %d changed, %d unconfirmed." % (c1["new"], c1["changed"], ha.uncertain_total(c1))))
     if b.button("Disable" if h["enabled"] else "Enable", key=key + "_tog"):
         ha.set_enabled(conn, hid, not h["enabled"])
         st.rerun()
@@ -150,22 +162,26 @@ def _render(st, key, conn, cases, get_conns, campaign_map, table):
     if not runs:
         st.caption("This hunt has not run yet.")
         return
-    table(pd.DataFrame([{"Started": r["started_at"], "Trigger": r["trigger"], "Status": _RUN_LABEL.get(r["status"], r["status"]),
+    table(pd.DataFrame([{"Started": r["started_at"], "Trigger": r["trigger"], "Status": _run_text(r),
                          "Examined": "-" if r["examined"] is None else r["examined"], "Matches": "-" if r["matched"] is None else r["matched"],
-                         "New": r["new_count"], "Changed": r["changed_count"], "Gone": r["gone_count"], "Not comparable": r["uncertain_count"],
-                         "Complete": "No" if (r["timed_out"] or r["incomplete"]) else ("-" if r["status"] == "failed" else "Yes"),
+                         "New": r["new_count"], "Changed": r["changed_count"], "Gone": r["gone_count"], "Unconfirmed": r["uncertain_count"],
+                         "Complete": "No" if (r["timed_out"] or r["incomplete"]) else ("-" if r["status"] in ("failed", "abandoned", "skipped") else "Yes"),
                          "Note": ("Baseline" if r["is_baseline"] else (r["error"] or ""))} for r in runs]))
     rid = st.selectbox("Execution", [r["run_id"] for r in runs], key=key + "_run_sel_" + hid,
-                       format_func=lambda i: next((("%s \u00b7 %s" % (r["started_at"], _RUN_LABEL.get(r["status"], r["status"]))) for r in runs if r["run_id"] == i), i))
+                       format_func=lambda i: next((("%s \u00b7 %s" % (r["started_at"], _run_text(r))) for r in runs if r["run_id"] == i), i))
     run = next((r for r in runs if r["run_id"] == rid), None)
     if not run:
         return
     if run["status"] == "failed":
-        st.error("This run failed: %s" % thql._md(run["error"] or "execution error", ha.MAX_ERROR_CHARS))
+        st.error("This run failed: %s" % ha._md(run["error"] or "execution error", ha.MAX_ERROR_CHARS))
+    elif run["status"] == "abandoned":
+        st.error("This run was interrupted or abandoned before finishing: %s. It produced no findings and nothing is implied about the data." % ha._md(run["error"] or "", ha.MAX_ERROR_CHARS))
+    elif run["status"] == "skipped":
+        st.info("This run was skipped: %s" % ha._md(run["error"] or "", ha.MAX_ERROR_CHARS))
     elif run["timed_out"] or run["incomplete"]:
         st.warning("This run was incomplete (timed out, capped, truncated or undecided records); absence is not implied.")
     findings = ha.get_findings(conn, rid)
-    if not findings and run["status"] != "failed":
+    if not findings and run["status"] in ha._COMPARABLE:
         st.caption("No finding rows are stored for this run (none matched, or they were pruned; only the newest %d comparable runs keep findings)." % ha.FINDING_RUNS_KEPT)
     if findings:
         findings.sort(key=lambda f: (f["status"] != "new", f["status"] != "possibly_new", f["status"] != "changed", f["status"], f["record_id"] or ""))

@@ -332,22 +332,27 @@ This records the CI workflow result only. It does not imply live-network, Supaba
 
 ## Phase 8.9 — Threat Hunting Automation & Scheduled Retro-Hunt
 
-**Implementation status:** implemented in the working tree; **not verified**. No tests, compilation checks, security scans or benchmarks were run by the implementer, and no test files were added or changed in this phase. Independent verification is pending.
+**Implementation status:** implemented, then revised in an improvement and hardening pass; **not verified**. No tests, compilation checks, security scans or benchmarks were run by the implementer, and no test files were added or changed. Independent verification is pending.
 
 **Scope:**
-- `hunt_automation.py`: saved-hunt CRUD, opt-in due-hunt scheduler (DB-level atomic claim, stale-claim expiry, no threads), execution through `thql.parse`/`thql.run`, deterministic comparison (`compare_runs`, `fingerprint`, `attr_digest`), history, notifications, Markdown/JSON export. Additive tables `ha_hunts`, `ha_runs`, `ha_findings`, `ha_notifications`; fixed parameterised SQL only.
-- `hunt_automation_ui.py` and `app.py`: panel (section 12) wrapped in try/except; automatic runs are off by default and bounded (30 s between checks, 2 hunts per check).
-- THQL, Retro-Hunt, scoring, verdicts, timeline, entity graph and existing tables are unchanged.
+- `hunt_automation.py`: saved-hunt CRUD, opt-in due-hunt scheduler with a compare-and-swap SQLite claim, stale/future-claim recovery, execution through `thql.parse`/`thql.run`, deterministic comparison (`compare_runs`, `fingerprint`, `attr_digest`, `input_signature`), history, deduplicated notifications, bounded retention, Markdown/JSON export. Additive tables with CHECK constraints and unique guards; fixed parameterised SQL only.
+- `hunt_automation_ui.py`: panel (section 12) with explicit labels for success, success with no matches, timed out, incomplete, failed, abandoned, skipped and running; unconfirmed comparisons are labelled as such.
+- `app.py` is unchanged in this pass. THQL, Retro-Hunt, scoring, verdicts and existing tables are unchanged.
+
+**Hardening changes in this pass:**
+- Memory-hunt comparison corrected: `input_signature()` now returns `None` for memory and `None`/empty is never accepted as proof of identical input, so a memory hunt can no longer report `gone`; it reports `unverified`. Email hunts confirm `gone` only when both runs are complete and saw the same email-id set.
+- Baseline selection requires the same dataset, normalised query and compatibility key (`memory:<connections queried>` for memory); legacy runs without the key are never used. Campaign id was removed from the attribute digest.
+- Claim is a compare-and-swap; stale and future-dated claims are recoverable and recorded as `abandoned`; a script interruption is recorded as `abandoned` and re-raised; failed runs retry after at most one hour; an unexpected exception still records a `failed` run.
+- A memory search that read no database is `failed`, not a successful empty run. Email hunts without analysed emails record one `skipped` run.
+- Retention keeps alert evidence beyond the 3-run finding window (cap 1000 rows/hunt), 200 runs/hunt, protects unread notifications, and prunes only the claimed hunt. Notifications are deduplicated.
 
 **Points for independent verification:**
-- Claim logic: two connections racing for one hunt; stale-claim recovery; claim released in `finally` on success, failure and recording error; delete refused while claimed.
-- `compare_runs` truth table: first run = baseline; new vs possibly_new (earlier run incomplete); changed vs unchanged; gone vs unverified_absent (incomplete run or different email set); uncertain for missing/duplicate record ids; independence from result order and timestamps.
-- Baseline selection ignores failed runs and runs of a different normalised query/dataset; pruning never removes the baseline's findings (findings kept for the newest 3 comparable runs).
-- Memory connections are created only for memory hunts and closed in `finally`; email hunts with no analysed emails return `no_data` without recording a run.
-- Failed, timed-out and incomplete runs create the right notifications; notification text contains no email content; Markdown export escapes untrusted text.
-- Corrupted rows (bad frequency, empty query, missing fields) and database errors do not break other panels; widget keys (`hunt_auto_panel_*`) and `st.rerun()` flashes do not interfere with the THQL panel.
-- Existing source-slice tests that scan `app.py` end at the THQL panel marker; confirm section 12 (which calls `get_connection`) stays outside those slices.
+- `compare_runs` truth table, especially: memory hunts never `gone`; email hunts `gone` only with complete runs and equal signatures; `possibly_new` after an incomplete baseline; query change or different compatibility key starts a baseline; independence from ordering and timestamps; duplicate or missing record ids.
+- Claim races between two connections; stale and future-dated claim takeover and the resulting `abandoned` run; claim release on every path; BaseException handling; delete CAS.
+- `ensure_schema` on a fresh database, on a first-revision database (adds `compat_key`), and with pre-existing duplicate rows (unique indexes skipped, no crash); one-time initialisation cache.
+- Retention: alert rows survive the 3-run window; nothing of another hunt is deleted; baseline findings are never pruned; unread notifications survive.
+- Panel behaviour on reruns, widget keys (`hunt_auto_panel_*`), corrupted rows, and that section 12 stays outside the source slices used by `test_attack_dna.py` and `test_entity_graph.py` (they end at the `# Phase 8.8: THQL threat-hunting query panel` marker and `test_phase7_integration_script.py` anchors on the unchanged evidence-hash line).
 
-**Limitations:** no background service (open page plus opt-in required); single-user databases are shared across sessions; email hunts compare only like-for-like email sets; memory hunts see only the newest rows; a match is a lead, not attribution.
+**Limitations:** open page plus opt-in required; single-user databases are shared across sessions; file-name record ids are unstable; memory hunts search only the newest rows and never confirm disappearance; a change in the number of readable memory databases starts a new baseline.
 
 **Disposition:** Do not record Phase 8.9 as tested or complete until independent verification has been performed.
