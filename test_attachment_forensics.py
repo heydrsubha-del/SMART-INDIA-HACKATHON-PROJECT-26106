@@ -759,7 +759,7 @@ class EvidenceReportIntegrationTests(unittest.TestCase):
 class Phase86BzipXzTests(unittest.TestCase):
     """Phase 8.6 BZIP2/XZ forensics. Written, NOT executed by the author; verification is independent."""
     LONG = b"plain text content\n" * 50
-    RND = b"".join(hashlib.sha256(bytes([i])).digest() for i in range(400))          # incompressible, deterministic
+    RND = b"".join(hashlib.sha256(i.to_bytes(2, "big")).digest() for i in range(400))          # incompressible, deterministic
     HTML = b"<script>var d=atob('aGk=');var b=new Blob([d]);var u=URL.createObjectURL(b);var a=document.createElement('a');a.download='x';a.click();</script>"
     KINDS = (("bzip2", ".bz2", bz2.compress), ("xz", ".xz", lzma.compress))
 
@@ -1000,6 +1000,37 @@ class Phase86BzipXzTests(unittest.TestCase):
             b.expired = mock.Mock(side_effect=[False, True])                                 # deadline passes between decoder steps of one stream
             out, state, _ = AF._decompress_bounded(kind, comp(b"\0" * (3 * 1024 * 1024)), 8 * 1024 * 1024, b)
             self.assertEqual((out, state), (b"", "time_limit"), kind)
+
+    def test_deadline_is_checked_per_input_slice_not_per_stream(self):
+        """A large, output-light stream used to be fed to the decoder in one call, so the wall-clock budget could be overrun by a single call."""
+        big = b"".join(hashlib.sha256(i.to_bytes(4, "big")).digest() for i in range(10000))      # ~320 KB, incompressible
+        for kind, ext, comp in self.KINDS:
+            data = comp(big)
+            self.assertGreater(len(data), 4 * AF._IN_STEP)
+            sizes = []
+            real_cls = bz2.BZ2Decompressor if kind == "bzip2" else lzma.LZMADecompressor
+
+            class Spy:
+                def __init__(self, *a, **k):
+                    self._d = real_cls(*a, **k)
+
+                def decompress(self, data, max_length=-1):
+                    sizes.append((len(data), max_length))
+                    return self._d.decompress(data, max_length)
+
+                def __getattr__(self, n):
+                    return getattr(self._d, n)
+            b = AF._Budget()
+            b.expired = mock.Mock(return_value=False)
+            target = (AF.bz2, "BZ2Decompressor") if kind == "bzip2" else (AF.lzma, "LZMADecompressor")
+            with mock.patch.object(target[0], target[1], Spy):
+                out, state, tail = AF._decompress_bounded(kind, data, 8 * 1024 * 1024, b)
+            self.assertEqual((out, state, tail), (big, "complete", b""), kind)
+            self.assertTrue(all(n <= AF._IN_STEP and 0 < m <= AF._STEP for n, m in sizes), (kind, sizes[:3]))
+            self.assertGreaterEqual(b.expired.call_count, len(data) // AF._IN_STEP, kind)
+            b = AF._Budget()
+            b.expired = mock.Mock(side_effect=[False, False, True])                            # deadline passes after the second slice of input
+            self.assertEqual(AF._decompress_bounded(kind, data, 8 * 1024 * 1024, b), (b"", "time_limit", b""), kind)
 
     # ---- trailing bytes / concatenated streams
     def test_trailing_bytes_are_reported_and_partial(self):

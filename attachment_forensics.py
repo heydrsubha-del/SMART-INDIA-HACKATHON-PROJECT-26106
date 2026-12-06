@@ -1064,6 +1064,7 @@ def _gzip_forensics(cx, data, name, depth, budget, path=None):
 # recorded, nothing written to disk, executed or rendered. Output of a stream that fails to decode is discarded (no recovery); stdlib bz2/lzma
 # cannot tell a checksum failure from other corruption, so both are reported as a corrupt, uninspected stream.
 _STEP = 1024 * 1024                                  # decoder output granularity; the deadline is checked between steps
+_IN_STEP = 64 * 1024                                 # compressed input fed per decoder call (bounds input-heavy, output-light work per step)
 _XZ_MEMLIMIT = 64 * 1024 * 1024                      # decoder dictionary/memory ceiling (an XZ header can request far more than the output cap)
 _XZ_MAGIC = b"\xfd7zXZ\x00"
 _BZ_NEXT_MAGICS = (b"\x31\x41\x59\x26\x53\x59", b"\x17\x72\x45\x38\x50\x90")      # first block header / end-of-stream marker
@@ -1073,33 +1074,37 @@ _WRAP = {"bzip2": {"label": "BZIP2", "ext": (".bz2",), "tar_ext": (".tbz2", ".tb
 
 def _decompress_bounded(kind, data, limit, budget):
     """(output, state, tail). state: complete | truncated | over_limit | corrupt | memory_limit | time_limit | stalled.
-    Every decoder call carries max_length, so output never exceeds limit + 1 bytes. Output of corrupt/stalled/limit-by-memory/time streams is
+    Every decoder call carries max_length and at most _IN_STEP input bytes, so output never exceeds limit + 1 bytes and the deadline is checked at least every
+    _STEP output / _IN_STEP input bytes. Output of corrupt/stalled/limit-by-memory/time streams is
     discarded (b'') because it cannot be trusted. `tail` is the unused input after a complete first stream."""
     try:
         dec = bz2.BZ2Decompressor() if kind == "bzip2" else lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=_XZ_MEMLIMIT)
     except Exception:
         return b"", "corrupt", b""
-    out, src, idle = bytearray(), (data if isinstance(data, bytes) else bytes(data)), 0
+    out, src, pos, idle = bytearray(), (data if isinstance(data, bytes) else bytes(data)), 0, 0
     while True:
+        if dec.needs_input and pos >= len(src):
+            return bytes(out), "truncated", b""
         if budget.expired():
             return b"", "time_limit", b""
+        piece = b""
+        if dec.needs_input:                                  # feed compressed input in slices so one call never has unbounded input work either
+            piece = src[pos:pos + _IN_STEP]
+            pos += len(piece)
         try:
-            chunk = dec.decompress(src, min(_STEP, limit + 1 - len(out)))
+            chunk = dec.decompress(piece, min(_STEP, limit + 1 - len(out)))
         except MemoryError:
             return b"", "memory_limit", b""
         except lzma.LZMAError as exc:
             return b"", ("memory_limit" if "memory" in str(exc).lower() else "corrupt"), b""
         except (OSError, ValueError, EOFError):
             return b"", "corrupt", b""
-        src = b""
         out += chunk
         if len(out) > limit:
             return bytes(out[:limit]), "over_limit", b""
         if dec.eof:
-            return bytes(out), "complete", bytes(dec.unused_data)
-        if dec.needs_input:
-            return bytes(out), "truncated", b""
-        idle = 0 if chunk else idle + 1
+            return bytes(out), "complete", bytes(dec.unused_data) + src[pos:]
+        idle = 0 if (chunk or piece) else idle + 1
         if idle > 8:
             return b"", "stalled", b""
 
