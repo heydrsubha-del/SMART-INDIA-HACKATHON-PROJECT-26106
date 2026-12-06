@@ -114,8 +114,14 @@ def render(st, key, cases, get_conns, campaign_map, table):
                       res.get("records_with_extraction_errors", 0), res.get("records_undecided", 0)))
     if res["truncated"]:
         st.warning("Only the first %d of %d matches are listed." % (len(res["results"]), res["matched"]))
-    if res["timed_out"]:
-        st.warning("The %.0f second time limit was reached; results are partial." % res["limits"]["seconds"])
+    if res.get("memory_load_timed_out"):
+        st.warning("Threat-memory loading timed out (%.0f second limit): %s row(s) were loaded and %d of them were evaluated. Unloaded and unevaluated rows were NOT searched, so these results are incomplete."
+                   % (res["limits"]["seconds"], res.get("memory_rows_loaded"), res["examined"]))
+    elif res.get("evaluation_timed_out"):
+        st.warning("Evaluation timed out (%.0f second limit): %d record(s) were evaluated and the rest were NOT searched, so these results are incomplete."
+                   % (res["limits"]["seconds"], res["examined"]))
+    else:
+        st.caption("Loading and evaluation completed within the time limit.")
     if res["records_capped"]:
         st.warning("The search was capped (%d analysed emails, or the newest %d threat-memory rows per database); older or additional records were not searched."
                    % (thql.MAX_RECORDS, thql.MAX_MEMORY_ROWS))

@@ -689,7 +689,9 @@ def load_memory(conns, deadline=None):
 def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SECONDS):
     """Never raises. -> dict: ok, error, query, normalized, dataset, results, examined, matched, truncated (result list cut),
     timed_out, records_capped (input cut at MAX_RECORDS / MAX_MEMORY_ROWS), records_with_capped_values, records_with_extraction_errors,
-    records_with_truncated_values, records_undecided (never reported as matches), notices, memory_sources, limits.
+    records_with_truncated_values, records_undecided (never reported as matches), memory_load_timed_out / evaluation_timed_out /
+    memory_rows_loaded (timed_out is true if either; when memory loading times out, rows loaded are evaluated only as far as the one
+    shared deadline allows, so `examined` can be smaller than `memory_rows_loaded`), notices, memory_sources, limits.
     cases: analysed-email result dicts (never mutated; extra fields are set on copies). conns: dedicated sqlite3 connections the
     CALLER closes (memory dataset only). campaign_map: {scan_id: campaign_id} from the Unified Campaign Timeline (optional)."""
     try:
@@ -699,6 +701,7 @@ def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SE
     base = {"ok": False, "error": None, "query": str(text)[:MAX_QUERY_CHARS] if isinstance(text, str) else "", "normalized": None, "dataset": None,
             "results": [], "examined": 0, "matched": 0, "truncated": False, "timed_out": False, "records_capped": False,
             "records_with_capped_values": 0, "records_with_extraction_errors": 0, "records_with_truncated_values": 0, "records_undecided": 0,
+            "memory_load_timed_out": False, "evaluation_timed_out": False, "memory_rows_loaded": None,
             "notices": [], "memory_sources": None,
             "limits": {"results": MAX_RESULTS, "records": MAX_RECORDS, "memory_rows": MAX_MEMORY_ROWS, "seconds": budget}}
     try:
@@ -725,9 +728,8 @@ def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SE
             recs, queried, failed, capped, mem_timeout = load_memory(conns, deadline)
             base["memory_sources"] = {"queried": queried, "failed": failed, "timed_out": mem_timeout}
             base["records_capped"] = capped
-            if mem_timeout:
-                base["timed_out"] = True
-                base["notices"].append("The time limit was reached while loading threat memory; only the rows read so far were searched (partial results).")
+            base["memory_load_timed_out"] = bool(mem_timeout)        # the SAME single deadline keeps running: it is never reset or extended
+            base["memory_rows_loaded"] = len(recs)
             if queried == 0:
                 base["notices"].append("No threat-memory connection was available, so nothing was searched.")
             elif failed:
@@ -736,13 +738,13 @@ def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SE
         recs.sort(key=lambda r: (str(r.get("scan_id") or r.get("_evidence_hash") or r.get("id") or ""), str(r.get("name") or r.get("indicator") or "")))
         for rec in recs:
             if time.monotonic() > deadline:
-                base["timed_out"] = True
+                base["evaluation_timed_out"] = True      # records remain that were not evaluated
                 break
             r = _Rec(rec, deadline)
             try:
                 state, ev = _eval(ast, r)
             except _TimeUp:
-                base["timed_out"] = True
+                base["evaluation_timed_out"] = True
                 break
             base["examined"] += 1
             base["records_with_capped_values"] += 1 if r.capped else 0
@@ -756,6 +758,7 @@ def run(text, cases=None, conns=None, campaign_map=None, max_seconds=MAX_EXEC_SE
                     base["results"].append(dict(ref(rec), evidence=ev[:MAX_EVIDENCE_PER_RESULT]))
                 else:
                     base["truncated"] = True
+        base["timed_out"] = base["memory_load_timed_out"] or base["evaluation_timed_out"]
         base["ok"] = True
         return base
     except Exception:
@@ -777,7 +780,8 @@ def to_markdown(res):
     lines = ["### THQL query (Phase 8.8)", "", "Query: %s" % _md(res["query"], MAX_QUERY_CHARS), "Normalised: %s" % _md(res["normalized"], MAX_QUERY_CHARS),
              "Dataset: %s \u00b7 examined %d \u00b7 matched %d%s%s%s" % (
                  _md(res["dataset"]), res["examined"], res["matched"], " \u00b7 RESULT LIST TRUNCATED" if res["truncated"] else "",
-                 " \u00b7 TIME LIMIT REACHED (partial)" if res["timed_out"] else "", " \u00b7 INPUT CAPPED (partial)" if res["records_capped"] else ""),
+                 (" \u00b7 MEMORY LOADING TIMED OUT (%s row(s) loaded, %d evaluated; partial)" % (res.get("memory_rows_loaded"), res["examined"])
+                  if res.get("memory_load_timed_out") else (" \u00b7 EVALUATION TIMED OUT (%d evaluated; partial)" % res["examined"] if res.get("evaluation_timed_out") else "")), " \u00b7 INPUT CAPPED (partial)" if res["records_capped"] else ""),
              ]
     for n in res.get("notices") or []:
         lines.append("Notice: %s" % _md(n))
