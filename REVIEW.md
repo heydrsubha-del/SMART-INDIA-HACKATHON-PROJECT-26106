@@ -274,3 +274,34 @@ Phase 8.5 (Bounded Archive Content Forensics), implementation delivered, verific
 Phase 8.5 sparse TAR correction, implementation delivered, verification pending (nothing executed; no commit or push): in _tar_forensics a sparse member (ti.issparse(), checked before size-based checks so a sparse header with logical size 0 is still caught) now yields an unsupported_inspection finding with member path, limits_hit entry sparse_member_not_inspected:<path> and archive/overall status partial; content is never read. Ordinary zero-length files keep the old skip. Tests added: zero-length file stays ok, sparse fixture (GNU-format header of type S, with a fixture sanity assertion) is partial with explicit finding, evidence becomes uncertain. Reviewer point: the sparse fixture relies on tarfile accepting a header-only GNUTYPE_SPARSE member; the fixture asserts issparse() before the engine is run.
 
 Phase 8.6 (BZIP2 and XZ Archive Forensics), verified locally (Python 3.12.3, pytest 9.2.0, bandit 1.9.4; no commit or push). Fixes on top of the delivered implementation: (1) test collection error: Phase86BzipXzTests.RND used bytes([i]) for i up to 399 (ValueError); it now hashes i.to_bytes(2, "big"), still deterministic; (2) wall-clock budget: the decoder previously received the whole compressed input in one call, so an input-heavy, output-light stream could run past MAX_SECONDS inside a single call; _decompress_bounded now feeds at most _IN_STEP (64 KiB) of compressed input per call alongside the existing 1 MiB output step and checks the deadline before each call; tail and truncation semantics are preserved (tail = decoder unused_data plus unread input); regression test test_deadline_is_checked_per_input_slice_not_per_stream asserts slice sizes, check count and time_limit mid-stream. Remaining limit: a single step is not interruptible, and non-TAR inspection of the decompressed content is bounded by size limits, not the deadline. Commands/results: `python -m pytest -q test_attachment_forensics.py` 112 passed; focused `pytest test_attachment_forensics.py test_html_smuggling.py test_evidence_integration.py test_investigation_agent.py test_ai_evidence.py` 357 passed, 336 subtests; full suite `pytest -q --ignore=test_contributions.py --ignore=test_supabase_package_integrity.py --ignore=test_indicator_label_regression.py --ignore=test_indicator_validation_parity.py` 1927 passed, 2 skipped, 1633 subtests; `python -m compileall -q .` clean; `bandit -lll` on non-test sources exit 0 (3 Low findings in attachment_forensics.py lines 728/1284/1286 pre-date Phase 8.6); `pip-audit -r requirements.txt` no known vulnerabilities. Not run/unavailable: CodeQL (not installed); test_supabase_package_integrity.py, test_indicator_label_regression.py, test_indicator_validation_parity.py (private SQL-export CSVs absent, not counted as passed); test_contributions.py failed at collection (ModuleNotFoundError: review_tool; the module had been renamed to review_community_submissions_cli.py): the test now imports review_community_submissions_cli as RT (same JWT_ENV, requests, list_pending and decide interface; no compatibility shim, assertions unchanged; re-verification of that module is pending). Reviewer points still open: BZIP2 and XZ checksum failures are indistinguishable from other corruption in the stdlib (both malformed_archive, uninspected); XZ memory-limit detection matches 'memory' in the LZMAError text.
+
+---
+
+## Phase 8.7 — Unified Campaign Timeline
+
+**Implementation status:** present on GitHub `main` at commit `65e11eb227502534042430580461fb990cb44eae` (`feat: implement input validation and de-duplication in timeline processing`).
+
+**Scope (static review of the committed implementation):**
+- `campaign_timeline.py` validates inputs, builds a deterministic input fingerprint, de-duplicates identical full-content relationship records, preserves differing records for the same message, applies conservative handling when relationship class/confidence/score conflict, and constructs the timeline.
+- Provenance is bounded to at most 25 originating messages per observation and at most 5 distinct records per message. Truncation is not silent: the result carries origin/record omission counts and the UI surfaces the limitation.
+- `campaign_timeline_ui.py` renders the timeline and exposes provenance truncation/conflict warnings.
+- `app.py` integrates the panel into the analysed-email dossier, using a session cache keyed by the timeline input fingerprint. If a safe fingerprint is unavailable, the result is not cached.
+- The feature is session-scoped and evidence-driven. It is not a global campaign database, does not establish attribution or common ownership, and does not change threat scoring or verdicts.
+
+**Committed files:** `campaign_timeline.py`, `campaign_timeline_ui.py`, and `test_campaign_timeline.py` are present on `main`. The `app.py` integration was already present in the parent commit and remains in the current branch.
+
+**GitHub Actions verification:** workflow run [#281 — Security and Tests](https://github.com/heydrsubha-del/SMART-INDIA-HACKATHON-PROJECT-26106/actions/runs/47697507644), for the Phase 8.7 head commit, completed with conclusion **success**. All three jobs completed successfully:
+1. Python tests — syntax check and offline Python test step succeeded.
+2. Python dependency vulnerability audit — succeeded.
+3. Source security scan (Bandit) — blocking high-severity scan and medium-severity reporting step completed successfully.
+
+This records the CI workflow result only. It does not imply live-network, Supabase, production, or private-corpus tests were run unless those are separately recorded by their own evidence.
+
+**Review limitations / follow-up:**
+- The timeline remains dependent on the messages and source records loaded into the current session.
+- Provenance caps intentionally trade exhaustive display for bounded processing; consumers must respect the truncation flags/counts.
+- Conflicting records are disclosed and treated conservatively; analysts should inspect the underlying evidence before drawing conclusions.
+- Keep the UI language explicit that chronology and correlation are investigative leads, not attribution.
+- No Supabase migration, production setting, or scoring-weight change is part of this phase.
+
+**Disposition:** Phase 8.7 implementation is present on `main`, and GitHub Actions run #281 is green. Record this as CI-verified at the workflow level, while retaining the limits above. Do not describe the timeline as proof of a single attacker or campaign.
