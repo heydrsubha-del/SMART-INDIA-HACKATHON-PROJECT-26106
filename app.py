@@ -300,6 +300,7 @@ import campaign_intel                      # Phase 3: tactic_summary() for the A
 import entity_graph                        # Phase 4: edge_title() for the entity-graph panel (pure)
 import operator_detection_ui                # Phase 7: common operator panel (display-only)
 import thread_reconstruction, thread_ui      # Phase 8: email thread reconstruction (local, deterministic, display-only)
+import campaign_timeline, campaign_timeline_ui      # Phase 8.7: unified campaign timeline (local, deterministic, display-only)
 from classifier import (
     load_or_train,
     maybe_retrain_from_feedback,
@@ -15178,6 +15179,22 @@ if active_panel == "Forensic Report":
                                                                        key="thr_graph_" + str(sel_hash)[:16]))
             except Exception:
                 st.caption("The thread reconstruction panel could not be displayed for this message.")
+
+            # Phase 8.7: Unified Campaign Timeline over this session's analysed emails (evidence-driven, never changes the score).
+            try:
+                _num_head(10, "Unified Campaign Timeline", "#34d399",
+                          "Evidence-linked chronology \u00b7 grouping is not attribution and never changes the score")
+                _ct_cases = [r for r in _corr_cases.values() if isinstance(r, dict) and "error" not in r]
+                _ct_sig = (thread_reconstruction.input_fingerprint(_ct_cases), len(_ct_cases))
+                _ct_cached = st.session_state.get("campaign_timeline_cache")
+                if isinstance(_ct_cached, tuple) and _ct_cached[0] == _ct_sig:
+                    _ctl = _ct_cached[1]
+                else:
+                    _ctl = campaign_timeline.build_timeline(_ct_cases, thread=st.session_state.get("thread_reconstruction"))
+                    st.session_state["campaign_timeline_cache"] = (_ct_sig, _ctl)
+                campaign_timeline_ui.render(st, _ctl, key="ctl_" + str(sel_hash)[:16], table=lambda _df: _render_polished_table(tone="#34d399", df=_df))
+            except Exception:
+                st.caption("The campaign timeline panel could not be displayed for this message.")
 
             st.caption(f"SHA-256 Cryptographic Evidence Hash: `{sel_hash}`")
 
