@@ -302,6 +302,7 @@ import operator_detection_ui                # Phase 7: common operator panel (di
 import thread_reconstruction, thread_ui      # Phase 8: email thread reconstruction (local, deterministic, display-only)
 import campaign_timeline, campaign_timeline_ui      # Phase 8.7: unified campaign timeline (local, deterministic, display-only)
 import thql, thql_ui      # Phase 8.8: Threat Hunting Query Language (local, read-only search; never changes a score)
+import oauth_errors                    # Phase 9.1: fixed, allowlisted OAuth error text (provider/URL text is never echoed)
 import hunt_automation, hunt_automation_ui      # Phase 8.9: saved hunts, opt-in scheduled runs, change detection (reuses THQL; never changes a score)
 from classifier import (
     load_or_train,
@@ -1226,7 +1227,7 @@ if GOOGLE_OAUTH_READY or MICROSOFT_OAUTH_READY or YANDEX_OAUTH_READY:
     if _oauth_state and MICROSOFT_OAUTH_READY and _oauth_state.startswith(microsoft_oauth.STATE_PREFIX):
         if _oauth_error:
             st.query_params.clear()
-            st.session_state["_microsoft_oauth_error"] = _oauth_error
+            st.session_state["_microsoft_oauth_error"] = oauth_errors.callback_error_message(_oauth_error)   # URL value is attacker-controllable: never echoed
         elif _oauth_code:
             try:
                 _ms_token, _ms_email = microsoft_oauth.exchange_code_for_token(_oauth_code, state=_oauth_state)
@@ -1240,11 +1241,12 @@ if GOOGLE_OAUTH_READY or MICROSOFT_OAUTH_READY or YANDEX_OAUTH_READY:
                 st.rerun()
             except Exception as _ms_exc:
                 st.query_params.clear()
-                st.session_state["_microsoft_oauth_error"] = f"Microsoft sign-in failed while completing sign-in: {_ms_exc}"
+                print("microsoft_oauth_exchange_failed:", type(_ms_exc).__name__, flush=True)
+                st.session_state["_microsoft_oauth_error"] = f"Microsoft sign-in failed while completing sign-in: {oauth_errors.safe_exception_text(_ms_exc)}"
     elif _oauth_state and YANDEX_OAUTH_READY and _oauth_state.startswith(yandex_oauth.STATE_PREFIX):
         if _oauth_error:
             st.query_params.clear()
-            st.session_state["_yandex_oauth_error"] = _oauth_error
+            st.session_state["_yandex_oauth_error"] = oauth_errors.callback_error_message(_oauth_error)   # URL value is attacker-controllable: never echoed
         elif _oauth_code:
             try:
                 _ya_token, _ya_email = yandex_oauth.exchange_code_for_token(_oauth_code, state=_oauth_state)
@@ -1258,7 +1260,8 @@ if GOOGLE_OAUTH_READY or MICROSOFT_OAUTH_READY or YANDEX_OAUTH_READY:
                 st.rerun()
             except Exception as _ya_exc:
                 st.query_params.clear()
-                st.session_state["_yandex_oauth_error"] = f"Yandex sign-in failed while completing sign-in: {_ya_exc}"
+                print("yandex_oauth_exchange_failed:", type(_ya_exc).__name__, flush=True)
+                st.session_state["_yandex_oauth_error"] = f"Yandex sign-in failed while completing sign-in: {oauth_errors.safe_exception_text(_ya_exc)}"
     elif GOOGLE_OAUTH_READY and _oauth_error:
         st.query_params.clear()
         print("google_oauth_provider_error:", "".join(c for c in str(_oauth_error)[:40] if c.isalnum() or c == "_"), flush=True)
@@ -4286,7 +4289,7 @@ st.markdown(
     .stApp section[data-testid="stFileUploaderDropzone"] > div {flex:0 0 auto; align-items:center !important; width:100%;}
     .stApp [data-testid="stFileUploaderDropzoneInstructions"],
     .stApp [data-testid="stFileUploaderDropzoneInstructions"] > div {text-align:center !important; align-items:center !important; justify-content:center !important;}
-    .stApp [data-testid="stFileUploaderDropzoneInstructions"] small {display:none !important;}   /* size is stated in the header chips: 50 MB */
+    .stApp [data-testid="stFileUploaderDropzoneInstructions"] small {display:none !important;}   /* size is stated in the header chips: 25 MB */
     .stApp section[data-testid="stFileUploaderDropzone"] button {margin:2px auto 0 !important; align-self:center !important;}
     @media (max-width:700px) {.stApp section[data-testid="stFileUploaderDropzone"] button {width:auto; min-width:140px !important;}}
 
@@ -11205,7 +11208,7 @@ if active_panel == "Dashboard":
                         </div>
                         <div class="intake-meta">
                             <span class="intake-chip">.eml</span><span class="intake-chip">.txt</span><span class="intake-chip">.csv</span>
-                            <span class="intake-limit">50 MB per file</span>
+                            <span class="intake-limit">25 MB per file</span>
                         </div>
                     </div>""",
                     unsafe_allow_html=True,

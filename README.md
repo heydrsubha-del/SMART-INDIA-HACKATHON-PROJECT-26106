@@ -109,7 +109,7 @@ narratives and semantic origin correlation.
 
 ### <img src="https://img.shields.io/badge/-ACQUISITION-2fd8ff?style=flat-square" alt=""/>
 
-- 📁 **Evidence file upload (Channel B · Batch)**: single `.eml`/`.txt` files, or a bulk `.csv` manifest of cases, up to **50 MB per file**. CSV columns are detected by intelligent field mapping, so the CSV doesn't need one fixed schema.
+- 📁 **Evidence file upload (Channel B · Batch)**: single `.eml`/`.txt` files, or a bulk `.csv` manifest of cases, up to **25 MB per file**. CSV columns are detected by intelligent field mapping, so the CSV doesn't need one fixed schema.
 - ⚡ **Live IMAP mailbox interceptor (Channel A · Live)**: a read-only connection over IMAP-over-SSL (port 993) to Gmail, Yahoo, Outlook/Microsoft 365, Yandex, or any custom IMAP server. You can connect with an app password, an OAuth2 access token, or one-click **Sign in with Google / Outlook / Yandex**.
 - 🔐 **Password-free OAuth**: with Google, Microsoft and Yandex sign-in, your password never passes through the app. Sign-in can finish in a popup or new tab, and the code is handed back to the main tab through a secure relay (`BroadcastChannel`). The signed-in address is cached so it doesn't need retyping after a restart.
 - 🚀 **Instant message opening**: the newest 15 message bodies are prefetched in one background IMAP session and held in a per-session cache, so opening a message is close to instant. The inbox view shows sender avatars, subject tags (Security, Account, Billing…) and relative timestamps.
@@ -361,7 +361,7 @@ below.
      mail as read or deletes/moves anything.
    - **Channel B · Batch: Evidence file upload.** Analyses saved evidence
      offline, one message or a whole export. Drop in a `.eml`, `.txt`, or a
-     `.csv` manifest for a bulk batch (up to 50 MB per file). CSV uploads
+     `.csv` manifest for a bulk batch (up to 25 MB per file). CSV uploads
      support a Bulk Threat Scan with severity filtering (Critical / High /
      Medium / Low), a per-row Deep Dive, and "Analyze 10 Most Recent".
 
@@ -717,7 +717,7 @@ top-weighted terms, and the exact body text the model analysed.
 
 | Limit | Value |
 | --- | --- |
-| Upload size (EML / TXT / CSV) | 50 MB per file |
+| Upload size (EML / TXT / CSV) | 25 MB per file (enforced by `maxUploadSize = 25` in `.streamlit/config.toml`) |
 | IMAP messages prefetched in background | 15 newest |
 | Max size of a prefetched message | 4 MB |
 | Raw-message cache per session | 40 messages |
@@ -1239,3 +1239,85 @@ Scheduling needs an open page and the opt-in. In single-user mode the hunt table
 
 ### Implementation files
 `hunt_automation.py` (store, scheduler, execution, comparison, export), `hunt_automation_ui.py` (panel), `app.py` (import and section 12, unchanged in this pass).
+
+
+## Phase 9 - Production-readiness review (documentation, manifest, upload-limit consistency)
+
+### Verification status (read this before relying on any claim)
+
+| Level | Phase 9 status |
+| --- | --- |
+| Implementation completed | Yes, for the changes listed in `REVIEW.md` (Phase 9): upload-limit wording, manifest generator and regenerated manifest, documentation. No scoring formula, schema, hunt or evidence logic was changed. |
+| Static review completed | Partial, read-only: hunt-panel wiring and connection closing, `oauth_state.py` / `google_oauth.py` state handling, literal Streamlit widget keys, upload entry point, archive-parsing call sites, deserialization and code-execution patterns, manifest coverage. The ~1.2 MB `app.py` was **not** reviewed line by line. |
+| Locally tested | **No** test run by the Phase 9 author. Earlier owner-reported results recorded in `REVIEW.md` refer to earlier commits and are not re-established for the current head. |
+| GitHub CI verified | **Not established** here. `.github/workflows/security.yml` exists; no CI result is claimed. |
+| Private-corpus verified | **Not established** for Phases 8.7-8.9 or Phase 9. |
+| Live integration verified | **Not established** (Supabase, Google/Microsoft OAuth, Ollama). |
+
+Phase 8.9 remains implemented but not independently verified; the older Phase 8.9 wording in `REVIEW.md` is unchanged in substance and still applies.
+
+### Integrity manifest (`MANIFEST.sha256`)
+
+`MANIFEST.sha256` lists a SHA-256 for every Git-tracked file except itself. Regenerate it with the standard-library script `tools/generate_manifest.py` (run from the repository root after staging new files with `git add`; `--check` reports whether it is current without writing).
+
+- **Text files**: CRLF and lone CR are normalised to LF before hashing, so Windows and Linux checkouts produce identical hashes.
+- **Binary files** (`.eml` evidence samples, `.joblib`, GeoLite2 `.mmdb`, and any file containing a NUL byte or invalid UTF-8) are hashed as raw bytes and never normalised.
+- Format: header line `sha256  bytes  path`, then one line per file sorted by path in byte order, POSIX relative paths, LF endings. `bytes` is the length of the hashed content.
+- Untracked local data (`data/*` not committed, credentials, `supabase/.temp`, private exports) is never listed.
+- The manifest detects accidental drift between a checkout and the recorded state. It is not a signature: anyone who can edit the repository can regenerate it.
+
+### Offline operation and optional services
+
+Core analysis, scoring, THQL and hunt automation run locally on SQLite. Ollama/Qwen, nomic-embed, Supabase, live geolocation and threat-feed refresh are optional; they are designed to degrade rather than block analysis when unavailable (not re-verified in Phase 9). Supabase and OAuth features need their own configuration (see the configuration table above). When running more than one app worker, set `SIH26106_OAUTH_STATE_SECRET` (at least 32 bytes) so Google and Microsoft callbacks verify across workers. This does **not** help Yandex, whose transactions are process-local (see Phase 9.1).
+
+### Known limitations added or clarified in Phase 9
+
+- Uploads are limited to **25 MB per file** by `maxUploadSize = 25` in `.streamlit/config.toml` (earlier text said 50 MB; the effective limit was already 25 MB). Raising it is a deliberate resource decision, not a documentation fix.
+- The OAuth `state` value is HMAC-signed and expires after 10 minutes, but it is not encrypted and carries the PKCE `code_verifier` and nonce. It therefore travels in the callback URL (browser history, proxy logs). Keeping the verifier server-side would be an architectural change and is proposed in `REVIEW.md`, not implemented.
+- Without `SIH26106_OAUTH_STATE_SECRET`, the signing key is process-local; an app restart invalidates in-flight sign-ins.
+- Memory hunts never confirm that a finding disappeared (unchanged from Phase 8.9).
+
+
+### Phase 9 corrective pass - collaborative intelligence, OAuth and manifest
+
+**Verification status:** implemented for the items below; static review partial; locally tested: **no**; GitHub CI: **not established**; private corpus: **not established**; live integration (Supabase, Google, Microsoft, Yandex, Ollama): **not established**. See `REVIEW.md` for the full account.
+
+**Collaborative threat intelligence (design, unchanged by this pass).** Users may opt in to contribute indicators. Contributions are quarantined as `pending`; an authorised reviewer approves or rejects them; approval promotes the indicator to the shared tables, recording the number of distinct contributors, so repeated reports from one contributor are not counted as independent confirmation. Submission limits and a rejection block reduce spam and poisoning. Other users' scans then see approved shared indicators as historical intelligence next to exact-match and correlation results.
+
+**Shared versus private.** The contribution path reads only indicator type, normalised value and a claimed verdict from the client. Raw email content, mailbox data, OAuth tokens, session state and private reports are private. Threat memory, Attack DNA, Entity Graph and semantic origin embeddings are stored in the installation's own SQLite databases (per visitor in multi-user mode; the exact sharing scope of each store was not fully traced in this pass). The Supabase migrations contain no embedding storage, so centrally shared semantic embeddings and campaign fingerprints are **not implemented** (proposal in `REVIEW.md`). Missing or dimension-mismatched embeddings score 0 similarity instead of failing. Semantic similarity is a lead, never proof.
+
+**Confidence.** The base model probability, the threat score and verdict are unchanged. No separate community-confidence score is implemented; shared records carry `status`, `confidence` and `contributor_count`. A defined community-confidence layer is a proposal.
+
+**OAuth boundaries.** Yandex now validates its callback against a server-side, opaque, expiring, provider-bound, single-use transaction with PKCE and keeps tokens in the visitor's session only (sign-in no longer survives an app restart). Google and Microsoft still use signed, expiring state that carries the PKCE verifier (readable). No provider binds the transaction to the initiating browser yet; see `SECURITY.md` and `REVIEW.md`.
+
+**Manifest.** `tools/generate_manifest.py` now fails closed: a tracked file missing from the working tree is listed on stderr, nothing is written and the exit status is 2. The hashing policy above is unchanged.
+
+
+### Phase 9.1 - OAuth hardening (implementation delivered, not verified)
+
+**Verification status:** implemented; static review of the OAuth code paths only; locally tested: **no**; GitHub CI: **not established**; private corpus: **not established**; live OAuth, Supabase and production integration: **not established**.
+
+**Implemented**
+- Yandex: server-side, opaque, expiring (10 min), provider-bound, single-use transaction with a server-side PKCE verifier; callback validated before any token request; tokens kept in the visitor's session state only. The pending transaction is reused per browser session for up to 5 minutes so page reruns do not fill the store.
+- Error handling (Yandex and Microsoft): token-endpoint failures expose only the HTTP status and a provider `error` code from a strict allowlist (`oauth_errors.py`); `error_description`, response bodies, tokens, codes and verifiers are never echoed. Provider `?error=` callback parameters are no longer shown (fixed text instead). Unexpected exceptions are logged to the server console by class name only. Google already behaved this way and is unchanged.
+- Legacy Yandex token file: `.yandex_oauth_token_cache.json` is never read. It is deleted (never opened, symlinks unlinked not followed, directories left alone) whenever Yandex sign-in starts, completes or is cleared.
+- Manifest generator fails closed on missing tracked files.
+
+**One-time operator cleanup.** The legacy file is removed only when one of the Yandex actions above runs. On an existing deployment that never uses Yandex again it can remain on disk as an unused credential at rest, and an older copy of the app may still read it. Run `python yandex_oauth.py` once from the repository directory (or delete `.yandex_oauth_token_cache.json` and revoke the affected Yandex tokens), on every host that ran an older version.
+
+**Deployment behaviour of the OAuth transaction store**
+- Single process (default local run, Streamlit Community Cloud): supported.
+- Restart: an in-flight Yandex sign-in (at most 10 minutes) fails with "start sign-in again". Google/Microsoft signed state survives a restart only if `SIH26106_OAUTH_STATE_SECRET` is set.
+- Multiple workers or instances: **not supported for Yandex** (a callback reaching another process finds no transaction and fails closed). Google and Microsoft work if all workers share `SIH26106_OAUTH_STATE_SECRET`.
+- Full store: at most 256 live transactions; when full, the oldest is evicted, which can interrupt a login still in progress. A shared backend is a proposal, not implemented.
+
+**Outstanding (not implemented)**
+- Browser binding for all providers (login-CSRF protection is **not** complete). Design and requirements are in `REVIEW.md`.
+- Opaque server-side transactions for Google and Microsoft; both still carry the PKCE verifier inside signed, readable state.
+- Central semantic-embedding storage and the community-confidence layer.
+- Live verification of Yandex PKCE acceptance and of all OAuth flows.
+
+
+### Phase 9.3 - Browser-bound OAuth: design only (no code change, not verified)
+
+Browser binding and multi-worker OAuth are **not implemented**; login-CSRF protection is **not** complete. Streamlit cannot set an `HttpOnly` cookie, so secure binding needs a same-origin gateway in front of it. The proposed routes, cookie profiles (hosted HTTPS versus local HTTP), callback sequence and cookie lifecycle (no callback or redemption outcome deletes a cookie: the 60-second ticket cookie and 600-second binding cookie simply expire, and consumed records cannot be replayed, so leftover cookies are inert), a single atomic transaction-store contract (`create`, `consume`, `redeem_ticket`, `purge_expired`) covering transactions and one-time tickets (no claim of overall constant-time behaviour), one-sign-in-per-browser behaviour, multi-worker requirements (a shared transaction store **and** WebSocket session affinity), the encryption-at-rest gate for any persisted store, and the Google/Microsoft migration plan are in [`docs/OAUTH_BROWSER_BINDING_DESIGN.md`](docs/OAUTH_BROWSER_BINDING_DESIGN.md). Local development keeps working without any gateway, Redis or cloud service. Any gateway deployment would need a store reachable by both the gateway and Streamlit; persisted stores are not production-ready until encryption at rest and the other gates in the design are met. Status: implemented - none; static review - done; locally tested, CI, private corpus, live - not established.

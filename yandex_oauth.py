@@ -12,6 +12,13 @@ identically:
     get_cached_access_token() -> str | None
     clear_saved_token() -> None
 
+Security model (Phase 9): `state` is an opaque identifier whose transaction (PKCE verifier, email hint)
+lives server-side in oauth_transactions.py: unpredictable, 10-minute expiry, bound to this provider and
+consumed exactly once; a callback whose state is missing, unknown, expired, replayed or issued for another
+provider is rejected before any token request. Tokens are kept in the visitor's own Streamlit session state
+only; nothing is written to disk or shared between visitors. Browser binding is not implemented (see
+oauth_transactions.py and SECURITY.md).
+
 Setup (one-time, per environment):
   1. Register an app at https://oauth.yandex.com/client/new (Yandex ID ->
      "My Apps" -> "Create app"). Redirect URI: this app's URL (see
@@ -30,6 +37,8 @@ Yandex's token endpoint authenticates the client via form fields
 (client_id/client_secret in the POST body), not HTTP Basic Auth like
 Yahoo's does -- handled below.
 """
+import base64
+import hashlib
 import json
 import os
 import secrets
@@ -38,9 +47,15 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from safe_http import open_https
+import oauth_transactions
+import oauth_errors
+import stat
 
 _CLIENT_SECRET_PATH = "client_secret_yandex.json"
-_TOKEN_CACHE_PATH = ".yandex_oauth_token_cache.json"
+_LEGACY_TOKEN_CACHE_NAME = ".yandex_oauth_token_cache.json"     # shared on-disk cache written by older versions; removed, never read
+_SESSION_AUTH_KEY = "_yandex_oauth_pending"                     # per-visitor: reusable pending transaction (state + PKCE challenge only)
+_REUSE_SECONDS = 300
+_SESSION_TOKEN_KEY = "_yandex_oauth_token_cache"                # per-visitor Streamlit session state
 
 # On a host where you can't/shouldn't commit a client_secret_yandex.json
 # file (e.g. Streamlit Community Cloud), put
@@ -113,17 +128,49 @@ def redirect_uri():
     ).rstrip("/")
 
 
+def _pending_get(st):
+    try:
+        cached = st.session_state.get(_SESSION_AUTH_KEY)
+        if (isinstance(cached, dict) and time.time() - float(cached.get("at", 0)) < _REUSE_SECONDS
+                and isinstance(cached.get("state"), str) and cached["state"].startswith(STATE_PREFIX)
+                and oauth_transactions.is_live(cached["state"][len(STATE_PREFIX):], "yandex")):
+            return cached["state"], cached["challenge"]
+    except Exception:
+        pass
+    return None
+
+
 def get_authorization_url(email_hint=None):
     data = _load_client_secret()
     if not data:
         raise RuntimeError(client_secret_issue() or "Yandex OAuth is not configured.")
-    state = STATE_PREFIX + secrets.token_urlsafe(24)
+    purge_legacy_token_cache()
+    try:
+        import streamlit as st
+    except Exception:
+        st = None
+    # The sign-in link is rebuilt on every Streamlit rerun (including each keystroke in the email box).
+    # Reuse this visitor's still-live transaction instead of filling the bounded store with abandoned ones.
+    pending = _pending_get(st) if st is not None else None
+    if pending:
+        state, challenge = pending
+    else:
+        verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode("ascii")
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+        state = STATE_PREFIX + oauth_transactions.create("yandex", code_verifier=verifier)
+        if st is not None:
+            try:
+                st.session_state[_SESSION_AUTH_KEY] = {"state": state, "challenge": challenge, "at": time.time()}
+            except Exception:
+                pass
     params = {
         "client_id": data["client_id"],
         "redirect_uri": redirect_uri(),
         "response_type": "code",
         "scope": _SCOPES,
         "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
         "force_confirm": "yes",
     }
     if email_hint:
@@ -140,17 +187,18 @@ def _post_form(url, fields):
     )
     try:
         with open_https(req, allowed_hosts={"oauth.yandex.com"}, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return oauth_errors.read_json_object(resp)
     except urllib.error.HTTPError as e:
-        # Surface Yandex's actual JSON error body (e.g.
-        # {"error":"invalid_grant","error_description":"..."}) instead of
-        # the generic "HTTP Error 400: Bad Request" -- same reasoning as
-        # the fix applied to the retired yahoo_oauth.py.
+        # Only the status and an allowlisted RFC 6749 error code are surfaced. The response body,
+        # error_description and request details are untrusted and are never echoed or logged.
         try:
-            detail = e.read().decode("utf-8", errors="replace")
+            err_body = e.read(oauth_errors.MAX_BODY_BYTES)
         except Exception:
-            detail = ""
-        raise RuntimeError(f"Yandex token endpoint returned HTTP {e.code}: {detail or e.reason}") from e
+            err_body = None
+        raise oauth_errors.http_error("Yandex", getattr(e, "code", None), err_body) from None
+    except Exception:
+        # URLError / TLS / timeout / malformed JSON: exception text can carry request details, so none is kept.
+        raise oauth_errors.unreachable("Yandex") from None
 
 
 def fetch_email(access_token):
@@ -170,6 +218,15 @@ def exchange_code_for_token(code, state=None):
     data = _load_client_secret()
     if not data:
         raise RuntimeError(client_secret_issue() or "Yandex OAuth is not configured.")
+    # Validate the callback BEFORE contacting Yandex. The prefix only routes the callback; it proves nothing.
+    if not isinstance(state, str) or not state.startswith(STATE_PREFIX):
+        raise ValueError("Yandex OAuth state is missing. Start sign-in again.")
+    transaction = oauth_transactions.consume(state[len(STATE_PREFIX):], "yandex")
+    verifier = transaction.get("code_verifier", "") if transaction else ""
+    if not (43 <= len(verifier) <= 128):
+        raise ValueError("Yandex OAuth state is invalid, expired or already used. Start sign-in again.")
+    if not isinstance(code, str) or not code or len(code) > 2048:
+        raise ValueError("Yandex OAuth returned no valid authorization code. Start sign-in again.")
     token_resp = _post_form(
         _TOKEN_ENDPOINT,
         {
@@ -178,25 +235,78 @@ def exchange_code_for_token(code, state=None):
             "client_id": data["client_id"],
             "client_secret": data["client_secret"],
             "redirect_uri": redirect_uri(),
+            "code_verifier": verifier,
         },
     )
     access_token = token_resp.get("access_token")
     if not access_token:
-        raise RuntimeError(f"Yandex token exchange did not return an access token: {token_resp}")
+        raise RuntimeError("Yandex token exchange did not return an access token.")
+    _remove_legacy_token_cache()
     _save_token_cache(token_resp)
     email = fetch_email(access_token)
     return access_token, email
 
 
+def _legacy_cache_paths():
+    here = os.path.dirname(os.path.abspath(__file__))
+    seen, out = set(), []
+    for base in (os.getcwd(), here):          # the old code wrote relative to the working directory
+        path = os.path.join(base, _LEGACY_TOKEN_CACHE_NAME)
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+    return out
+
+
+def purge_legacy_token_cache():
+    """Delete the shared token file older versions wrote. It is never read.
+
+    Only the fixed file name in the working or module directory is touched. It is inspected with lstat (a
+    symlink is unlinked itself and never followed; a directory or other special file is left alone) and its
+    contents are never opened. Returns one status, by precedence:
+      "removed"  - at least one legacy file or symlink was deleted (even if another location was skipped or failed)
+      "failed"   - nothing was removed and at least one deletion or lstat failed
+      "skipped"  - nothing was removed or failed, and at least one path was safely left alone (not a file)
+      "absent"   - neither location exists
+    """
+    removed = failed = skipped = False
+    for path in _legacy_cache_paths():
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            failed = True
+            continue
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            skipped = True
+            continue
+        try:
+            os.unlink(path)
+            removed = True
+        except OSError:
+            failed = True
+    if failed:      # reported even when another copy was removed: a credential file may still be on disk
+        print("yandex_oauth: legacy token file could not be removed; delete .yandex_oauth_token_cache.json manually", flush=True)
+    if removed:
+        return "removed"
+    if failed:
+        return "failed"
+    return "skipped" if skipped else "absent"
+
+
+def _remove_legacy_token_cache():
+    purge_legacy_token_cache()
+
+
 def _save_token_cache(token_resp):
     try:
-        cache = {
+        import streamlit as st
+        st.session_state[_SESSION_TOKEN_KEY] = {
             "access_token": token_resp.get("access_token"),
             "refresh_token": token_resp.get("refresh_token"),
             "expires_at": time.time() + float(token_resp.get("expires_in", 3600)) - 60,
         }
-        with open(_TOKEN_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
     except Exception:
         pass
 
@@ -226,8 +336,8 @@ def _refresh(cache):
 
 def get_cached_access_token():
     try:
-        with open(_TOKEN_CACHE_PATH, "r", encoding="utf-8") as f:
-            cache = json.load(f) or {}
+        import streamlit as st
+        cache = st.session_state.get(_SESSION_TOKEN_KEY) or {}
     except Exception:
         return None
     if not cache.get("access_token"):
@@ -238,7 +348,13 @@ def get_cached_access_token():
 
 
 def clear_saved_token():
+    _remove_legacy_token_cache()
     try:
-        os.remove(_TOKEN_CACHE_PATH)
-    except OSError:
+        import streamlit as st
+        st.session_state.pop(_SESSION_TOKEN_KEY, None)
+    except Exception:
         pass
+
+
+if __name__ == "__main__":      # one-time operator cleanup: python yandex_oauth.py
+    print("legacy token file:", purge_legacy_token_cache())

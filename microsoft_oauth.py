@@ -34,6 +34,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from safe_http import open_https
+import oauth_errors
 from oauth_state import pack as _pack_oauth_state, unpack as _unpack_oauth_state
 
 _CLIENT_SECRET_PATH = "client_secret_microsoft.json"
@@ -47,13 +48,31 @@ _SCOPES = (
 
 STATE_PREFIX = "msoauth:"
 _SESSION_TOKEN_KEY = "_microsoft_oauth_credentials"
+_SESSION_ERROR_KEY = "_microsoft_oauth_last_error"      # per-visitor Streamlit session state; never module-level
+_MAX_ERROR_CHARS = 200
 
-_LAST_ERROR = None
+
+def _set_error(message):
+    """Record a fixed, bounded status line for THIS visitor's session only (None clears it). Never holds
+    credentials or provider response text; silently does nothing without a Streamlit session."""
+    try:
+        import streamlit as st
+        if message:
+            st.session_state[_SESSION_ERROR_KEY] = str(message)[:_MAX_ERROR_CHARS]
+        else:
+            st.session_state.pop(_SESSION_ERROR_KEY, None)
+    except Exception:
+        pass
 
 
 def last_error():
-    """Human-readable reason the most recent token refresh/exchange failed."""
-    return _LAST_ERROR
+    """Human-readable reason the most recent token refresh/exchange failed in the current session."""
+    try:
+        import streamlit as st
+        value = st.session_state.get(_SESSION_ERROR_KEY)
+        return value if isinstance(value, str) and value else None
+    except Exception:
+        return None
 
 
 def _load_client_secret():
@@ -140,15 +159,17 @@ def _post_form(url, fields):
     )
     try:
         with open_https(req, allowed_hosts={"login.microsoftonline.com"}, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return oauth_errors.read_json_object(resp)
     except urllib.error.HTTPError as e:
-        # Surface Microsoft's real error (invalid_grant, invalid_client, AADSTS...)
+        # Only the status and an allowlisted RFC 6749 error code are surfaced. error_description (AADSTS text,
+        # trace and correlation ids) and the response body are untrusted and are never echoed.
         try:
-            detail = json.loads(e.read().decode("utf-8", errors="replace"))
-            detail = f"{detail.get('error')}: {detail.get('error_description', '')}".strip()
+            err_body = e.read(oauth_errors.MAX_BODY_BYTES)
         except Exception:
-            detail = str(e.reason)
-        raise RuntimeError(f"Microsoft token endpoint returned HTTP {e.code}: {detail}") from e
+            err_body = None
+        raise oauth_errors.http_error("Microsoft", getattr(e, "code", None), err_body) from None
+    except Exception:
+        raise oauth_errors.unreachable("Microsoft") from None
 
 
 def fetch_email(access_token):
@@ -165,7 +186,6 @@ def fetch_email(access_token):
 
 
 def exchange_code_for_token(code, state=None):
-    global _LAST_ERROR
     data = _load_client_secret()
     if not data:
         raise RuntimeError(client_secret_issue() or "Microsoft OAuth is not configured.")
@@ -189,11 +209,11 @@ def exchange_code_for_token(code, state=None):
     )
     access_token = token_resp.get("access_token")
     if not access_token:
-        raise RuntimeError(f"Microsoft token exchange did not return an access token: {token_resp}")
+        raise oauth_errors.OAuthFlowError("Microsoft token exchange did not return an access token.")
     if not token_resp.get("refresh_token"):
-        _LAST_ERROR = "No refresh token was issued (is offline_access granted?). Sign-in will expire in ~1 hour."
+        _set_error("No refresh token was issued (is offline_access granted?). Sign-in will expire in ~1 hour.")
     else:
-        _LAST_ERROR = None
+        _set_error(None)
     _save_token_cache(token_resp)
     email = fetch_email(access_token)
     return access_token, email
@@ -213,13 +233,12 @@ def _save_token_cache(token_resp):
 
 
 def _refresh(cache):
-    global _LAST_ERROR
     data = _load_client_secret()
     if not data:
-        _LAST_ERROR = client_secret_issue()
+        _set_error(client_secret_issue())
         return None
     if not cache.get("refresh_token"):
-        _LAST_ERROR = "No refresh token saved - please sign in with Outlook again."
+        _set_error("No refresh token saved - please sign in with Outlook again.")
         return None
     try:
         token_resp = _post_form(
@@ -233,14 +252,14 @@ def _refresh(cache):
             },
         )
         if not token_resp.get("access_token"):
-            _LAST_ERROR = f"Refresh returned no access token: {token_resp}"
+            _set_error("Refresh returned no access token.")
             return None
         token_resp.setdefault("refresh_token", cache.get("refresh_token"))
         _save_token_cache(token_resp)
-        _LAST_ERROR = None
+        _set_error(None)
         return token_resp.get("access_token")
     except Exception as exc:
-        _LAST_ERROR = str(exc)
+        _set_error(oauth_errors.safe_exception_text(exc))
         return None
 
 
@@ -263,3 +282,4 @@ def clear_saved_token():
         st.session_state.pop(_SESSION_TOKEN_KEY, None)
     except Exception:
         pass
+    _set_error(None)                                    # sign-out also clears this session's status line

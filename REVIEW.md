@@ -357,3 +357,147 @@ This records the CI workflow result only. It does not imply live-network, Supaba
 **Limitations:** open page plus opt-in required; single-user databases are shared across sessions; file-name record ids are unstable; memory hunts search only the newest rows and never confirm disappearance; a change in the number of readable memory databases starts a new baseline.
 
 **Disposition:** Do not record Phase 8.9 as tested or complete until independent verification has been performed.
+
+
+## Phase 9 - Production-readiness review
+
+**Implementation status:** partial implementation delivered, **not verified**. The author ran no tests, compilation checks, security scans, dependency audits or benchmarks, made no commit or push, and changed no test file. Independent verification is pending.
+
+**Baseline:** `main` at `25a52b6052aaa4bef26a24a975fc953e6e075211`. The supplied ZIP matched that commit apart from CRLF line endings (it lacks `tests/` and `samples/` and contains untracked local files, none of which were touched).
+
+**Confirmed defects fixed:**
+1. `MANIFEST.sha256` was stale: it omitted 13 tracked files (`campaign_timeline.py`, `campaign_timeline_ui.py`, `thql.py`, `thql_ui.py`, `hunt_automation.py`, `hunt_automation_ui.py`, `test_campaign_timeline.py`, `test_thql.py`, `test_hunt_automation.py`, `tests/__init__.py`, `data/model.joblib`, `data/GeoLite2-ASN.mmdb`, `data/GeoLite2-City.mmdb`) plus the manifest itself, which is intentionally excluded (an earlier count of 14 included the manifest). Many listed hashes also depended on CRLF working-tree bytes and so differed on LF checkouts. Fixed by `tools/generate_manifest.py` and a regenerated manifest (policy in README).
+2. Upload limit mismatch: the intake card and README advertised 50 MB per file while `.streamlit/config.toml` enforces 25 MB. Text corrected to 25 MB in `app.py` (two strings, one CSS comment) and `README.md`; the limit itself is unchanged.
+
+**Reviewed, no defect demonstrated:** hunt/THQL connection ownership (connections closed in `finally`); `tracker.get_connection` closes the handle on schema failure; no `shell=True`, `yaml.load` or `extractall` in application code; `joblib.load` only on local model files; OAuth state is HMAC-signed with expiry, PKCE and ID-token nonce binding, tokens held in session state only; duplicate literal widget keys in `app.py` are comments or mutually exclusive branches.
+
+**Proposed, not implemented (needs approval):** keep the PKCE `code_verifier` and nonce server-side (keyed by a random state id) instead of inside the signed-but-readable `state`. Scope: `oauth_state.py`, `google_oauth.py`, `microsoft_oauth.py`, plus a bounded in-process or SQLite transaction store.
+
+**Not reviewed in this pass:** most of `app.py` (session-state lifecycle, dynamic widget keys), Supabase configuration and failure handling, retention beyond Phase 8.9, `report.py` provenance paths. These are not cleared by this review. (Yandex OAuth and the contribution SQL were examined in the Phase 9 corrective pass below.)
+
+**Points for independent verification:** run `python tools/generate_manifest.py --check` on both Windows and Linux checkouts; confirm `.eml` samples hash identically on both; confirm no test pins the old "50 MB" text (none was found by text search); full test suite and CI on this head.
+
+**Disposition:** do not record Phase 9 as verified or complete.
+
+
+## Phase 9 corrective pass - OAuth, manifest, collaborative-intelligence review
+
+**Implementation status:** partially implemented, **not verified**. The author ran no tests, compilation checks, security scans, dependency audits or benchmarks, made no commit or push, changed no test file and touched no database. Independent verification is pending.
+
+**Architecture decision recorded:** shared, reviewer-approved community intelligence is intentional and was preserved. No shared-intelligence, Supabase, semantic-correlation, Attack DNA or Entity Graph code or schema was changed.
+
+**Confirmed defects fixed**
+1. `tools/generate_manifest.py` silently skipped tracked files missing from the working tree, producing a manifest that looked complete. It now collects every missing path, prints them to stderr, writes nothing and exits 2 (also under `--check`). Hashing policy, ordering and exclusions are unchanged.
+2. `yandex_oauth.exchange_code_for_token` accepted any `state` (the `yaoauth:` prefix was only used for routing) and never verified the transaction. Yandex now uses `oauth_transactions.py`: opaque 256-bit identifier, 10-minute expiry, provider binding, single use, server-side PKCE S256 verifier (sent as `code_challenge`, then `code_verifier`). The callback is validated before any request to Yandex.
+3. Yandex wrote access and refresh tokens to a shared file (`.yandex_oauth_token_cache.json`) that any visitor's session could read via `get_cached_access_token`. Tokens now live only in the visitor's Streamlit session state (as in `microsoft_oauth.py`); the legacy file is deleted, never read. Token-endpoint failure messages no longer echo the response body.
+
+**Behaviour changes to check:** Yandex sign-in no longer survives an app restart (same as Microsoft). Yandex PKCE support on the provider side has not been confirmed live; if Yandex rejects `code_challenge`, sign-in will fail and needs a live check.
+
+**Not implemented, with reasons**
+- **[HISTORICAL - SUPERSEDED by Phase 9.3 revision 4. Not current guidance.]** **Browser binding for any provider.** The relay (`app.py`, `navigateAppFrame`) loads the callback URL in a new page load, which starts a new Streamlit session, so `st.session_state` cannot hold a binding. Only a cookie survives. *Earlier proposal (rejected in Phase 9.3):* set a binding cookie from the relay JavaScript. A client-set cookie cannot be `HttpOnly`, so the current design uses a same-origin gateway instead. The earlier proposal would have changed the relay JavaScript in the 1.2 MB `app.py` and needs a live browser check, so it is not applied. Login-CSRF is therefore mitigated only by unpredictable, short-lived, single-use state for Yandex and by signed, expiring state for Google and Microsoft.
+- **Server-side verifier for Google and Microsoft.** `oauth_transactions.py` is built so these can adopt it, but existing tests pin the signed-state format (`test_local_oauth.py`, `test_contribution_auth.py`) and test files may not be changed in this phase. Migrating them also removes multi-worker callback support unless the store is moved to a shared backend (SQLite file or Supabase). *Proposal:* migrate both providers, update those tests, and choose the store with the deployment in mind.
+- **Central semantic intelligence.** The Supabase migrations contain no embedding or vector storage. Semantic origin embeddings (`nomic_embed.py`) are stored in the local SQLite `threat_memory.db`; `_cosine` already returns 0 for missing or dimension-mismatched vectors. Sharing sanitised embeddings centrally needs a new reviewed schema, RLS and a contribution path, which means a production migration and is a design proposal, not a code fix.
+- **Community-confidence layer.** No scoring formula, probability or verdict was changed. Existing shared records carry `status`, `confidence` and `contributor_count`. A separate "community intelligence confidence" (verification, independent contributors, age, contradictions, no double counting) should be specified and approved before implementation.
+
+**Collaborative contribution pipeline as read from `supabase/migrations/20261013000001_contributions.sql` (static reading only, not executed):** submissions enter `indicator_submissions` as `pending`; only type, normalised value and claimed verdict are read from the client; a database function takes identity and status from the database; per-contributor hourly and daily limits and a block after repeated rejections apply; a reviewer cannot approve their own submission; promotion to `shared_indicators` is server-side and records the count of distinct contributors. Later migrations (`20261014`, `20261015`, `20261027`, `20261121`) change protection, self-review, limits and RPC grants and were not re-read line by line.
+
+**Not reviewed in this pass:** most of `app.py`, `entity_graph.py`, `attack_dna.py`, `correlate.py`, `cloud_backend.py` and the report provenance paths for private-data leakage into shared records; Supabase live behaviour; failure handling when Supabase is unavailable.
+
+**Points for independent verification:** `tools/generate_manifest.py` with a deleted tracked file (exit 2, no write, paths listed) and with a clean tree; Yandex flow with missing, forged, replayed, expired and wrong-provider state, and with a second session reading the token; confirm no test references the removed Yandex file cache or the old Yandex state format (a text search of `test_*.py` for "yandex" found none); live Yandex sign-in including PKCE acceptance; `oauth_transactions` bounds and single-use under concurrency; that Google and Microsoft behaviour is unchanged.
+
+**Disposition:** do not record Phase 9 as verified or complete.
+
+
+## Phase 9.1 - OAuth hardening, migration safety
+
+**Implementation status:** delivered, **not verified**. The author ran no tests, compilation, linting, scans or benchmarks, made no commit or push, changed no test file and touched no database. Baseline: the Phase 9 files as delivered in `phase9_final_changes.zip` on top of `25a52b6`.
+
+**Confirmed defects fixed**
+1. Raw provider text reached the UI. Microsoft: `_post_form` put `error` and `error_description` into the exception; `exchange_code_for_token` embedded the whole token response dict; `app.py` displayed that exception, and `last_error()` showed it. Yandex had the same raw-body path. Fix: new `oauth_errors.py` (strict allowlist of RFC 6749 codes, bounded reads, fixed messages, `from None` so no request or response detail travels in the exception chain); both `_post_form` functions and the Microsoft refresh path use it.
+2. Attacker-controllable callback text: for Microsoft and Yandex, the `?error=` URL value was stored and shown verbatim as markdown. It is now mapped to fixed text, as Google already did. Exchange failures print the exception class only.
+3. Store churn in my own Phase 9 Yandex design: the sign-in link, and therefore a transaction, was created on every Streamlit rerun, so a few hundred reruns across visitors could evict a login in progress. The pending transaction is now reused per session (5 minutes), and the unused email hint is no longer stored.
+4. Legacy token-file removal was only a side effect of sign-in. It is now `purge_legacy_token_cache()`: fixed file name in the working and module directories, `lstat` only, symlinks unlinked and not followed, non-regular files skipped, contents never opened, failures reported without contents; also runnable as `python yandex_oauth.py`.
+
+**Transaction store (`oauth_transactions.py`):** all mutation is under one lock; `consume` removes the entry before validating it, so a second or concurrent callback gets nothing; state ids must match the `token_urlsafe` alphabet (`fullmatch`, so a trailing newline is rejected); expired entries are purged on every create, consume, `is_live` and `purge_expired` call; capacity eviction happens only in `create`. Chosen full-store behaviour: evict the oldest rather than refuse new logins. Consequence, documented: a flood of abandoned pages can interrupt an in-progress login (user sees "start sign-in again"); per-session reuse limits ordinary churn but is not flood protection.
+
+**Google and Microsoft:** signed-state formats, PKCE handling, expiry and session-based token storage are unchanged (existing tests pin them). Google's callback and exchange paths already showed only fixed text and were not changed. Opaque server-side transactions for both remain a separate proposal because they need test changes and a shared backend decision.
+
+**Browser binding: OPEN.** Findings from the source: the relay script (`app.py`) opens the provider in a popup and the original tab then navigates (`navigateAppFrame`) to the callback URL, which starts a new Streamlit session; a same-tab fallback (`sih_local`) does the same. `st.session_state` therefore cannot carry a binding. A cookie is the only state that survives, but: Streamlit can read cookies server-side (`st.context.cookies`, read-only) and cannot set them; a cookie written from the relay JavaScript is not `HttpOnly`, runs in a script context that already reaches the page through `window.parent`, and its behaviour under `SameSite`, third-party/partitioned-cookie rules and iframe hosting is unverified here; `Secure` cannot be used on local `http://localhost`; and Google/Microsoft would need the binding value inside their pinned signed-state format. I judged any client-JS cookie workaround fragile and did not implement it.
+**[HISTORICAL - SUPERSEDED by Phase 9.3 revision 4. Not current guidance.]** *Phase 9.1 design sketch (kept as a record only):* a same-origin route in front of Streamlit would set an `HttpOnly` binding cookie, store only its SHA-256 with the transaction, and verify it at callback. That sketch also had the gateway clear the cookie after consuming the transaction; Phase 9.3 revision 4 **rejected all cookie deletion** (delayed requests and delayed `Set-Cookie` responses can remove a newer attempt's cookie) and relies on cookie expiry. **The only current design is `docs/OAUTH_BROWSER_BINDING_DESIGN.md` (revision 4); do not implement from this paragraph.** Login-CSRF protection must **not** be described as complete until a gateway is actually implemented.
+
+**Process-local store, deployment behaviour:** single process supported; restart fails in-flight Yandex sign-ins closed; multiple workers or instances do not support Yandex login; `SIH26106_OAUTH_STATE_SECRET` supports Google and Microsoft across workers only. **[HISTORICAL - SUPERSEDED by Phase 9.3 revision 4. Not current guidance.]** The Phase 9.1 sketch of a backend abstraction (`create`, `consume`, `is_live`, `purge_expired`) is **superseded**. The current proposed interface is exactly `create`, `consume`, `redeem_ticket`, `purge_expired` (design Section 4). `is_live` exists only as a helper of the implemented, process-local Yandex store in `oauth_transactions.py` (Phase 9.1) and is **not** part of the proposed gateway interface. No new infrastructure was added.
+
+**Shared intelligence:** untouched. No scoring, probability, schema, Supabase, quarantine, approval, semantic-correlation, Attack DNA or Entity Graph change. Central semantic-embedding storage and the community-confidence layer remain proposals.
+
+**Compatibility notes:** public functions used by `app.py` keep their signatures; `OAuthFlowError` subclasses `RuntimeError`; Microsoft and Yandex error text is shorter and no longer includes provider descriptions; a Yandex PKCE rejection by the provider would show as an HTTP 400 `invalid_request`/`invalid_grant` code and needs a live check.
+
+**Migration and manual steps:** run `python yandex_oauth.py` once on each host that ran an older version and revoke Yandex tokens that may have been stored; confirm `.yandex_oauth_token_cache.json` is absent.
+
+**Not reviewed:** `app.py` beyond the OAuth callback and sign-in blocks, the other Yandex/Microsoft UI branches, Supabase failure handling, and `get_authorization_url` error display (`Couldn't start sign-in: {e}`, which shows only locally generated configuration text).
+
+**Points for independent verification:** Yandex and Microsoft with a 400 body containing `error_description`, access/refresh-token-like strings, markdown and HTML (nothing but status and an allowlisted code may appear, in UI, `last_error()` or console); `?error=` with hostile text; non-JSON, oversized and non-object responses; forged, replayed, expired and wrong-provider Yandex state; concurrent consumption (exactly one winner); trailing-newline and non-ASCII state; store capacity and purge behaviour; legacy file as regular file, symlink (target untouched), directory, unreadable and absent; reuse of the pending transaction across reruns and after expiry; Google and Microsoft behaviour unchanged; manifest `--check` after any further edit.
+
+**Disposition:** do not record Phase 9.1 as verified or complete. Browser binding remains OPEN.
+
+
+## Phase 9.2 - OAuth session-isolation corrections
+
+**Implementation status:** delivered, **not verified**. No tests, compilation, linting, scans or benchmarks were run; no commit or push; no test file, database, Supabase object or scoring code was touched. Baseline: Phase 9.1.
+
+**Defects fixed (both found by independent review of Phase 9.1)**
+1. `microsoft_oauth._LAST_ERROR` was a module-level variable shared by every visitor of the process, so one visitor's refresh failure could be shown to another through `last_error()`. It is now stored in the current Streamlit session (`_microsoft_oauth_last_error`); `last_error()` keeps its signature and returns only the current session's value, or `None` when no session state is available. Only fixed, bounded (200 characters) status lines are stored, never credentials or provider response text. The status changes as follows: a successful exchange that returns a refresh token clears the previous status; a successful exchange that returns no refresh token replaces it with a fixed warning that `offline_access` did not produce a refresh token (sign-in will expire in about an hour); a successful refresh clears it; sign-out (`clear_saved_token`) clears the current session's status. Failed refreshes set a fixed sanitised message. Rendering the sign-in link does not clear it, because the link is rebuilt on every rerun and would hide the reason the user needs to see. No global per-user dictionary or other shared mutable error store exists.
+2. `yandex_oauth.purge_legacy_token_cache()` could report "skipped" after it had removed a legacy file, if the other checked location held a directory. Precedence is now: `removed` (at least one file or symlink deleted) > `failed` (nothing removed and a deletion or `lstat` failed) > `skipped` (only safely skipped paths) > `absent`. If any deletion failed, a fixed console warning is printed even when another copy was removed, because a credential file may still be on disk; the return value alone does not reveal that case. Unchanged: `lstat` only, symlinks unlinked and never followed, directories and other files never removed, contents never opened or restored, no filesystem detail in output.
+
+**Preserved:** public function names and signatures, Google signed state, Microsoft and Yandex callback and exchange flow, sanitised error text, the OAuth transaction store, the relay JavaScript, shared intelligence, Supabase and scoring.
+
+**Still open:** browser binding (login-CSRF protection is **not** complete); process-local Yandex transaction store; Google and Microsoft opaque server-side transactions; central semantic embeddings; community-confidence layer; live OAuth and production verification.
+
+**Points for independent verification:** two sessions in one process (a refresh failure in session A must not appear in session B; sign-out and a successful exchange clear it); `last_error()` with no Streamlit session; stored text never longer than 200 characters and never containing provider text; purge with file+directory, file+file, symlink (target untouched), directory only, unreadable path and neither present, checking the precedence above and that no path other than the fixed legacy name is touched.
+
+**Disposition:** do not record Phase 9.2 as verified or complete.
+
+
+## Phase 9.3 - Browser binding and multi-worker OAuth: design only
+
+**[HISTORICAL - SUPERSEDED by Phase 9.3 revision 4. Not current guidance.]** This is the first Phase 9.3 note, kept as history. The current design and the single current source of truth are the consolidated section "Phase 9.3 design corrections (revisions 2 to 4)" below and `docs/OAUTH_BROWSER_BINDING_DESIGN.md` (revision 4).
+
+**Implementation status:** documentation and design only. **No source code was changed**, nothing was tested or verified, and browser binding and multi-worker OAuth are **not implemented**. No tests, compilation, scans or benchmarks were run; no commit or push; no database, Supabase object, shared-intelligence or scoring code was touched.
+
+**Static findings (current architecture)**
+- The provider redirect starts a new Streamlit session, so `session_state` cannot bind a callback to its initiating browser.
+- The app never reads or sets cookies (`st.context` is unused). Streamlit can read cookies but cannot set a response cookie; a cookie written from the relay JavaScript cannot be `HttpOnly`. A weak client-side workaround was therefore deliberately not built.
+- The repository contains no gateway, proxy or container configuration and no code that trusts `X-Forwarded-*`. Redirect URIs come from environment variables, not the request `Host`; this boundary is correct and must be preserved.
+- Yandex's store is process-local; Google and Microsoft signed state works across workers only with a shared `SIH26106_OAUTH_STATE_SECRET`.
+- No new confirmed defect was found in this pass, so no code was changed.
+
+**Outcome:** browser binding stays **OPEN**; login-CSRF protection is **not** complete. The full gateway design (routes, cookie attributes, callback sequence, one-time ticket bound to the cookie hash, store interface, backends, Google/Microsoft migration plan, local versus HTTPS behaviour) is in `docs/OAUTH_BROWSER_BINDING_DESIGN.md` and is a **proposal**.
+
+**Deployment requirements for a future implementation:** a same-origin gateway able to set `HttpOnly` cookies in front of Streamlit; HTTPS for the `Secure`/`__Host-` cookie; a shared transaction store for more than one worker; log configuration that drops callback query strings; a browser test matrix. Encryption at rest is **not** an open question in the current design: for any persisted store (SQLite file, Redis, PostgreSQL) it is a **mandatory deployment gate**, together with key management, an approved authenticated cipher, file and directory permissions, SQLite sidecar files, backups and purge (design Section 7). Until the gate is met only a gateway-owned in-memory store is acceptable for hosted use.
+
+**Not changed:** Google signed state, Microsoft and Yandex flows, the relay JavaScript, the transaction store, shared threat intelligence, Supabase and scoring.
+
+**Points for independent verification:** that this document makes no implementation claim; that the design's cookie attributes and sequence are sound; that no code file changed relative to Phase 9.2 other than the manifest.
+
+**Disposition:** do not record Phase 9.3 as implemented, verified or complete.
+
+
+## Phase 9.3 design corrections (revisions 2 to 4)
+
+**Documentation only.** No source, configuration, database or test file changed in any of these revisions; nothing was implemented, tested, compiled, scanned or benchmarked; no commit or push. **Implemented: none. Proposed: every browser-binding and multi-worker design element. Open: browser binding, login-CSRF protection, multi-worker OAuth.** Overall constant-time behaviour is **not established or claimed**; only the digest comparison uses `hmac.compare_digest`. **This section and `docs/OAUTH_BROWSER_BINDING_DESIGN.md` (revision 4) are the single current source of truth for the browser-binding, gateway and store design.** Earlier proposals elsewhere in this file (Phase 9 corrective pass, Phase 9.1, the first Phase 9.3 note) are marked historical and are superseded by it; the earlier per-revision Phase 9.3 notes were replaced by this section.
+
+**Corrections made across revisions 2 to 4**
+1. Cookie profiles are complete for hosted HTTPS (`__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`) and local HTTP (plain name, no `Secure`, other attributes kept), lifetimes 600 s (binding) and 60 s (ticket). A top-level GET callback is required; cross-site iframe and POST callbacks are unsupported.
+2. Verification wording: `st.context.cookies` exposes cookies from the initial request, so visibility is verified during app initialization, not on the WebSocket handshake.
+3. Multi-worker: a shared transaction store is separate from Streamlit session handling, which also needs WebSocket session affinity; a gateway deployment needs a store reachable by both the gateway and Streamlit; persisted stores are not production-ready until encryption at rest and the other gates are met.
+4. One atomic store contract: `create(kind, ...)` for transactions and tickets (separate keyspaces), `consume`, `redeem_ticket`, `purge_expired`; each consume or redeem fetches and deletes atomically, has exactly one winner under concurrency and never restores a record. Outcome tables define unknown, replay, expired, wrong provider, missing cookie, mismatch and success.
+5. Timing: `hmac.compare_digest` protects only the digest comparison; the design relies on a uniform generic failure page, 256-bit ids and burn-on-failure.
+6. One OAuth attempt per browser is supported; a stale callback fails without touching the newer attempt's cookies; a reordered `/oauth/start` response can make the newer attempt fail closed (denial of one attempt, not a bypass).
+7. Ticket transport: preferably a short-lived `HttpOnly` cookie, not a URL; the URL parameter is a documented fallback with its limits (`Referrer-Policy` does not clear history).
+
+**Revision 4 (cookie-lifecycle correction).** Earlier revisions cleared cookies on callback failures, through a `/oauth/clear` route using a redemption tombstone and a `confirm_redeemed()` operation. Those mechanisms had races that a server-side digest check cannot close: a delayed cleanup request carries whatever cookies the browser holds now (possibly the newer attempt's), and a delayed `Set-Cookie` deletion response removes a cookie by name, domain and path regardless of its current value. All of it is removed: no `/oauth/clear`, no tombstone, no `confirm_redeemed()`, and no callback or redemption outcome deletes or modifies a cookie. The cookies expire after 60 s and 600 s; consumed transaction and ticket records cannot be replayed successfully, so residual cookies are inert. Any future cleanup mechanism would need per-flow cookie names and an explicit answer to both request-correlation and response-ordering races.
+
+**Superseded historical proposals, for the record only:** cookie set from the relay JavaScript (Phase 9 corrective pass); gateway clears the cookie after consuming the transaction and the `is_live` interface sketch (Phase 9.1); encryption at rest as an open question (first Phase 9.3 note). Their implemented parts (Phase 9.1 and 9.2 code) are unchanged.
+
+**Points for independent verification:** no document presents cookie deletion, `/oauth/clear`, a tombstone or `confirm_redeemed()` as current design (the historical paragraphs are labelled superseded); sequence, store contract, outcome tables and summaries agree; no document claims implementation or overall constant-time behaviour; no non-documentation file changed.
+
+**Disposition:** do not record this design as implemented, verified or complete.
